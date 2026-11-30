@@ -1,0 +1,45 @@
+:root {
+  color-scheme: light;
+  --navy: #141522;
+  --dark: #0d0e15;
+  --panel: #23263a;
+  --parchment: #dfcfb5;
+  --tan-panel: #d7c7ae;
+  --gold: #f6c344;
+  --green: #42a864;
+  --blue: #3a82ce;
+  --red: #cc444b;
+  --pixel: 'Press Start 2P', 'Courier New', monospace;
+  --terminal: 'VT323', 'Courier New', monospace;
+  font-family: var(--terminal);
+  background: var(--navy);
+  color: #f0e5d1;
+  font-smooth: never;
+  -webkit-font-smoothing: none;
+}
+
+* { box-sizing: border-box; border-radius: 0 !important; }
+html { min-width: 320px; min-height: 100%; background: var(--navy); image-rendering: pixelated; }
+body {
+  position: relative;
+  min-width: 320px;
+  min-height: 100vh;
+  margin: 0;
+  background: linear-gradient(90deg, #141522 0 50%, #dfcfb5 50% 100%);
+}
+body::before, body::after {
+  position: fixed;
+  top: 0;
+  bottom: 0;
+  z-index: 0;
+  width: 50%;
+  content: '';
+  pointer-events: none;
+  image-rendering: pixelated;
+}
+body::before { left: 0; background-image: radial-gradient(#1b1d2e 1px, transparent 1px); background-size: 14px 14px; }
+body::after { right: 0; background-image: radial-gradient(#d2bfa1 1px, transparent 1px); background-size: 14px 14px; }
+app-root { position: relative; z-index: 1; display: block; min-height: 100vh; }
+button, select, input { font: inherit; border-radius: 0 !important; }
+button:focus-visible, select:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid #38bdf8; outline-offset: 2px; }
+::selection { color: #0d0e15; background: #f6c344; }

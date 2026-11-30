@@ -1,0 +1,190 @@
+<section class="workspace">
+  <div class="page-heading">
+    <div class="module-label"><span class="pulse-dot"></span> {{ modeTitle }} <span class="module-separator">/</span>
+      {{ mode === 'custom' ? 'ENTER CLUES' : mode === 'play' ? 'PLAYER TURN' : 'SOLUTION RUN' }}</div>
+    <div class="difficulty-control" *ngIf="mode !== 'custom'">
+      <label for="difficulty">DIFFICULTY</label>
+      <select id="difficulty" [value]="difficulty" (change)="setDifficulty($event)">
+        <option value="easy">EASY</option>
+        <option value="medium">MEDIUM</option>
+        <option value="hard">HARD</option>
+      </select>
+    </div>
+    <div class="custom-tag" *ngIf="mode === 'custom'">MANUAL GRID INPUT</div>
+  </div>
+
+  <div class="alert-banner conflict-banner" *ngIf="errorMessage" role="alert">
+    <span class="alert-icon">!</span><span>{{ errorMessage }}</span>
+  </div>
+  <div class="alert-banner success-banner" *ngIf="!errorMessage && statusMessage" aria-live="polite">
+    <span class="status-icon">OK</span><span>{{ statusMessage }}</span>
+  </div>
+
+  <div class="hud-layout">
+    <aside class="panel left-panel">
+      <div class="panel-heading"><span>PLAYER STATUS</span><span class="panel-code">HUD 01</span></div>
+
+      <div class="time-card">
+        <div class="card-label">SOLVE TIME</div>
+        <div class="time-value">{{ solveTimeMs === null ? '0' : solveTimeMs.toFixed(2) }}<small>ms</small></div>
+        <div class="time-caption">{{ solveTimeMs === null ? 'AWAITING SOLVE RUN' : 'LAST SOLVE RUN' }}</div>
+      </div>
+
+      <div class="telemetry-row">
+        <div><span>CELLS FILLED</span><strong>{{ filledCells }}<small> / 81</small></strong></div>
+        <div><span>GRID STATUS</span><strong class="status-value">{{ filledCells === 81 ? 'FULL' : 'ACTIVE' }}</strong></div>
+      </div>
+      <div class="health-bar completion-bar" aria-label="Board completion">
+        <span *ngFor="let segment of indexes" [class.filled]="segment < completionSegments"></span>
+      </div>
+
+      <div class="panel-divider"></div>
+
+      <ng-container *ngIf="mode === 'play'; else digitBankTitle">
+        <div class="toggle-row">
+          <div><strong>LIVE STEP CHECK</strong><small>VERIFY EACH MOVE WITH API</small></div>
+          <button class="switch" [class.on]="liveCheck" type="button" role="switch"
+            [attr.aria-checked]="liveCheck" (click)="liveCheck = !liveCheck; errorMessage = ''; isInputLocked = false">
+            <span></span><b>{{ liveCheck ? 'ON' : 'OFF' }}</b>
+          </button>
+        </div>
+        <button class="button button-gold undo-button" [class.needs-undo]="isInputLocked"
+          type="button" (click)="undo()" [disabled]="undoStack.length === 0">
+          UNDO STEP
+        </button>
+        <div class="panel-divider compact-divider"></div>
+      </ng-container>
+
+      <ng-template #digitBankTitle>
+        <div class="section-title">DIGIT BANK <span>1-9</span></div>
+      </ng-template>
+      <div class="digit-bank">
+        <button *ngFor="let digit of digits" type="button" (click)="enterDigit(digit)"
+          [disabled]="mode === 'auto' || isInputLocked || isBusy"
+          [class.selected-digit]="selectedValue === digit">
+          <b>{{ digit }}</b><small>{{ 9 - digitCounts[digit] }} LEFT</small>
+        </button>
+      </div>
+      <p class="keyboard-hint">KEYS: <kbd>1-9</kbd> ENTER / <kbd>ARROWS</kbd> MOVE / <kbd>DEL</kbd> CLEAR</p>
+
+      <div class="panel-note" *ngIf="mode === 'custom'">
+        Select a cell, then enter a digit. Clues lock when you solve.
+      </div>
+      <div class="panel-note" *ngIf="mode === 'play' && !liveCheck">
+        Checks are off. Fill all cells, then submit the board.
+      </div>
+    </aside>
+
+    <section class="board-stage" aria-label="Sudoku board">
+      <div class="board-frame">
+        <div class="board-topline"><span>PUZZLE GRID</span><span>09 X 09</span></div>
+        <div class="sudoku-grid" [class.locked-board]="mode === 'auto' || isInputLocked">
+          <ng-container *ngFor="let rowIndex of indexes">
+            <button *ngFor="let colIndex of indexes" type="button"
+              class="cell"
+              [id]="'cell-' + rowIndex + '-' + colIndex"
+              [class.given]="fixedCells[rowIndex][colIndex]"
+              [class.user-entry]="!fixedCells[rowIndex][colIndex] && cellValue(rowIndex, colIndex) !== 0"
+              [class.peer-highlight]="isPeerHighlight(rowIndex, colIndex)"
+              [class.same-value]="isSameValue(rowIndex, colIndex)"
+              [class.selected]="selectedCell[0] === rowIndex && selectedCell[1] === colIndex"
+              [class.conflict]="isConflict(rowIndex, colIndex)"
+              [class.last-action]="isLastAction(rowIndex, colIndex)"
+              [class.backtrack]="isBacktrackCell(rowIndex, colIndex)"
+              [class.box-right]="colIndex === 2 || colIndex === 5"
+              [class.box-bottom]="rowIndex === 2 || rowIndex === 5"
+              [disabled]="mode === 'auto' || fixedCells[rowIndex][colIndex] || isInputLocked"
+              [attr.aria-label]="'Row ' + (rowIndex + 1) + ', column ' + (colIndex + 1) + ', ' + (cellValue(rowIndex, colIndex) || 'empty')"
+              (click)="selectCell(rowIndex, colIndex)"
+              (keydown)="onCellKeydown($event, rowIndex, colIndex)">
+              {{ cellValue(rowIndex, colIndex) || '' }}
+            </button>
+          </ng-container>
+        </div>
+        <div class="board-bottomline">
+          <span>SELECTED <b>R{{ selectedCell[0] + 1 }} / C{{ selectedCell[1] + 1 }}</b></span>
+          <span>INPUT <b>{{ mode === 'auto' ? 'LOCKED' : isInputLocked ? 'PAUSED' : 'READY' }}</b></span>
+        </div>
+      </div>
+      <div class="board-legend">
+        <span><i class="legend-clue"></i> CLUE</span>
+        <span><i class="legend-entry"></i> ENTRY</span>
+        <span><i class="legend-error"></i> CONFLICT</span>
+      </div>
+    </section>
+
+    <aside class="panel right-panel">
+      <div class="panel-heading"><span>{{ mode === 'play' ? 'PLAYER MENU' : 'PLAYBACK' }}</span><span class="panel-code">HUD {{ mode === 'play' ? '03' : '02' }}</span></div>
+
+      <div class="action-stack">
+        <div class="section-title action-heading">ACTIONS</div>
+        <button *ngIf="mode !== 'custom'" class="button button-primary" type="button" (click)="generateBoard()" [disabled]="isBusy">
+          {{ isBusy ? 'CONNECTING...' : 'GENERATE BOARD' }}
+        </button>
+        <button *ngIf="mode === 'custom'" class="button button-red" type="button" (click)="clearBoard()" [disabled]="isBusy">
+          CLEAR BOARD
+        </button>
+        <button *ngIf="mode !== 'play'" class="button button-solve" type="button" (click)="solveBoard()" [disabled]="isBusy">
+          {{ isBusy ? 'SOLVING...' : 'SOLVE PUZZLE' }}
+        </button>
+        <button *ngIf="mode === 'play' && !liveCheck" class="button button-solve" type="button"
+          (click)="submitCompleteBoard()" [disabled]="isBusy || filledCells !== 81">
+          SUBMIT & CHECK RESULT
+        </button>
+      </div>
+
+      <ng-container *ngIf="mode !== 'play'; else playStatus">
+        <div class="panel-divider"></div>
+        <div class="section-title">STEP PLAYBACK <span>{{ currentStepIndex }} / {{ playbackSteps.length }}</span></div>
+        <div class="playback-buttons">
+          <button type="button" aria-label="Play or pause" (click)="togglePlayback()" [disabled]="playbackSteps.length === 0">
+            {{ isPlaying ? '||' : '>' }}
+          </button>
+          <button type="button" aria-label="Step backward" (click)="stepBack()" [disabled]="currentStepIndex === 0">&lt;&lt;</button>
+          <button type="button" aria-label="Step forward" (click)="stepForward()" [disabled]="currentStepIndex >= playbackSteps.length">&gt;&gt;</button>
+          <button type="button" aria-label="Reset playback" (click)="resetPlayback()" [disabled]="playbackSteps.length === 0">RESET</button>
+          <select aria-label="Playback speed" [value]="playbackSpeed" (change)="setPlaybackSpeed($event)">
+            <option>0.5x</option><option>1x</option><option>2x</option><option>Instant</option>
+          </select>
+        </div>
+        <input class="step-scrubber" type="range" min="0" [max]="playbackSteps.length"
+          [value]="currentStepIndex" (input)="seekPlayback($event)" aria-label="Playback position">
+        <div class="scrubber-labels"><span>START</span><span>{{ currentStepIndex }} / {{ playbackSteps.length }}</span><span>END</span></div>
+        <div class="health-bar playback-bar" aria-label="Step playback progress">
+          <span *ngFor="let segment of indexes" [class.filled]="segment < playbackSegmentsFilled"></span>
+        </div>
+
+        <div class="step-log-heading"><span>LIVE STEP LOG</span><span>{{ playbackSteps.length }} EVENTS</span></div>
+        <div class="step-log" aria-live="polite">
+          <div class="empty-log" *ngIf="playbackSteps.length === 0">SOLVE A BOARD TO LOAD THE STEP SEQUENCE</div>
+          <div class="step-row" *ngFor="let step of playbackSteps; let stepIndex = index"
+            [class.active-step]="stepIndex === currentStepIndex - 1"
+            [class.backtrack-step]="step.action === 'BACKTRACK'">
+            <span class="step-number">{{ (stepIndex + 1).toString().padStart(2, '0') }}</span>
+            <span class="step-badge">{{ step.action }}</span>
+            <span class="step-target">R{{ step.cell[0] + 1 }} C{{ step.cell[1] + 1 }}</span>
+            <span class="step-value">{{ step.action === 'BACKTRACK' ? '-' : '+' }}{{ step.value }}</span>
+          </div>
+        </div>
+      </ng-container>
+
+      <ng-template #playStatus>
+        <div class="play-status-card">
+          <span class="status-orbit">{{ liveCheck ? 'ON' : 'OFF' }}</span>
+          <strong>{{ isInputLocked ? 'MOVE PAUSED' : liveCheck ? 'LIVE CHECK ACTIVE' : 'FREE PLAY' }}</strong>
+          <small>{{ isInputLocked ? 'UNDO THE CONFLICTING MOVE TO CONTINUE' : liveCheck ? 'API VALIDATES EACH ENTRY' : 'CHECK THE GRID WHEN COMPLETE' }}</small>
+        </div>
+        <div class="panel-divider"></div>
+        <div class="section-title">RUN OBJECTIVE</div>
+        <div class="objective-list">
+          <div><span>01</span> Generate a puzzle</div>
+          <div><span>02</span> Fill every open cell</div>
+          <div><span>03</span> Submit for validation</div>
+        </div>
+        <div class="solve-time-mini" *ngIf="solveTimeMs !== null">
+          LAST SOLVE <strong>{{ solveTimeMs.toFixed(2) }} ms</strong>
+        </div>
+      </ng-template>
+    </aside>
+  </div>
+</section>
