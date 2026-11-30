@@ -27,7 +27,10 @@ def solve_board(request: SolveRequest) -> SolveResponse:
     if any(value < 0 or value > 9 for row in request.board for value in row):
         raise HTTPException(status_code=422, detail="Board values must be between 0 and 9")
 
-    result = ArcConsistencySolver(Board(request.board)).solve()
+    # Run 1 (timed): no logging, so time_ms measures only the algorithm.
+    # Run 2: same algorithm with logging, to build the trace for the tree view.
+    timed = ArcConsistencySolver(Board([row[:] for row in request.board]), record_trace=False).solve()
+    result = ArcConsistencySolver(Board([row[:] for row in request.board])).solve()
 
     def arc_model(step: ArcStep) -> ArcStepModel:
         return ArcStepModel(
@@ -80,8 +83,9 @@ def solve_board(request: SolveRequest) -> SolveResponse:
     return SolveResponse(
         solved=result.solved,
         board=result.board.grid,
-        steps=[arc_model(step) for step in result.steps],
+        # Arc steps are sent only inside `trace`; a separate `steps` list
+        # would repeat every one of them.
         search_steps=[search_model(step) for step in result.search_steps],
         trace=trace,
-        time_ms=result.time_ms,
+        time_ms=timed.time_ms,
     )

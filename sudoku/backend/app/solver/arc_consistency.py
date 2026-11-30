@@ -65,8 +65,11 @@ class ACResult:
 
 
 class ArcConsistencySolver:
-    def __init__(self, board: Board):
+    def __init__(self, board: Board, record_trace: bool = True):
         self.csp = SudokuCSP(board)
+        # False -> solve without building steps/trace, so time_ms measures only
+        # the algorithm (used for the easy/intermediate/hard timing comparison).
+        self.record_trace = record_trace
         self.steps: list[ArcStep] = []
         self.search_steps: list[SearchStep] = []
         self.trace: list[ArcStep | SearchStep] = []
@@ -117,6 +120,17 @@ class ArcConsistencySolver:
 
         while pending:
             (xi, xj), parent_step_id = pending.popleft()
+
+            if not self.record_trace:
+                # Same algorithm as below, without building ArcStep records.
+                if self.revise(xi, xj):
+                    if not self.csp.domains[xi]:
+                        return False
+                    for neighbor in sorted(self.csp.neighbors[xi]):
+                        if neighbor != xj:
+                            pending.append(((neighbor, xi), None))
+                continue
+
             domain_before = sorted(self.csp.domains[xi])
             self.revise(xi, xj)
             domain_after = sorted(self.csp.domains[xi])
@@ -218,18 +232,7 @@ class ArcConsistencySolver:
             self.depth += 1
             self.csp.domains[cell] = {value}
             inference_run_id = self._next_run_id
-            self._sequence += 1
-            self.search_steps.append(
-                SearchStep(
-                    sequence=self._sequence,
-                    action="assign",
-                    cell=cell,
-                    value=value,
-                    depth=self.depth,
-                    run_id=inference_run_id,
-                )
-            )
-            self.trace.append(self.search_steps[-1])
+            self._record_search("assign", cell, value, inference_run_id)
 
             # The new assignment can constrain every neighbor of this cell.
             queue = deque()
@@ -239,22 +242,27 @@ class ArcConsistencySolver:
             if self.ac3(queue) and self._backtrack():
                 return True
 
-            self._sequence += 1
-            self.search_steps.append(
-                SearchStep(
-                    sequence=self._sequence,
-                    action="backtrack",
-                    cell=cell,
-                    value=value,
-                    depth=self.depth,
-                    run_id=inference_run_id,
-                )
-            )
-            self.trace.append(self.search_steps[-1])
+            self._record_search("backtrack", cell, value, inference_run_id)
             self._restore(saved)
             self.depth -= 1
 
         return False
+
+    def _record_search(self, action: str, cell: Cell, value: int, run_id: int) -> None:
+        """Log an assign/backtrack node (skipped when record_trace is False)."""
+        if not self.record_trace:
+            return
+        self._sequence += 1
+        step = SearchStep(
+            sequence=self._sequence,
+            action=action,
+            cell=cell,
+            value=value,
+            depth=self.depth,
+            run_id=run_id,
+        )
+        self.search_steps.append(step)
+        self.trace.append(step)
 
     def _snapshot(self) -> Domains:
         """Copy of all domains, taken before an assignment."""

@@ -60,7 +60,6 @@ class TraceEventModel(BaseModel):
 class SolveResponse(BaseModel):
     solved: bool
     board: Grid
-    steps: list[ArcStepModel] = []
     search_steps: list[SearchStepModel] = []
     trace: list[TraceEventModel] = []
     time_ms: float
