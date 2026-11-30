@@ -1,8 +1,16 @@
 """Solve endpoints (Mode 1: AI solves generated board, Mode 2: AI solves user board)."""
 
-from fastapi import APIRouter
+from fastapi import APIRouter, HTTPException
 
-from app.models.schemas import SolveRequest, SolveResponse
+from app.models.schemas import (
+    ArcStepModel,
+    SearchStepModel,
+    SolveRequest,
+    SolveResponse,
+    TraceEventModel,
+)
+from app.solver.arc_consistency import ArcStep, ArcConsistencySolver, SearchStep
+from app.solver.board import Board
 
 router = APIRouter()
 
@@ -14,6 +22,66 @@ def solve_board(request: SolveRequest) -> SolveResponse:
     Returns the solved board, the arc consistency steps (for the tree view)
     and the time taken.
     """
-    # TODO (A): run ArcConsistencySolver, build response
-    # TODO (integration): call validator.is_solvable() first, once B finishes it
-    raise NotImplementedError
+    if len(request.board) != 9 or any(len(row) != 9 for row in request.board):
+        raise HTTPException(status_code=422, detail="Board must be a 9x9 grid")
+    if any(value < 0 or value > 9 for row in request.board for value in row):
+        raise HTTPException(status_code=422, detail="Board values must be between 0 and 9")
+
+    result = ArcConsistencySolver(Board(request.board)).solve()
+
+    def arc_model(step: ArcStep) -> ArcStepModel:
+        return ArcStepModel(
+            id=step.id,
+            sequence=step.sequence,
+            run_id=step.run_id,
+            xi=step.xi,
+            xj=step.xj,
+            domain_before=step.domain_before,
+            removed=step.removed,
+            domain_after=step.domain_after,
+            queue_added=step.queue_added,
+            parent_step_id=step.parent_step_id,
+            changed=step.changed,
+            contradiction=step.contradiction,
+            depth=step.depth,
+        )
+
+    def search_model(step: SearchStep) -> SearchStepModel:
+        return SearchStepModel(
+            action=step.action,
+            sequence=step.sequence,
+            run_id=step.run_id,
+            cell=step.cell,
+            value=step.value,
+            depth=step.depth,
+        )
+
+    trace = []
+    for event in result.trace:
+        if isinstance(event, ArcStep):
+            trace.append(
+                TraceEventModel(
+                    sequence=event.sequence,
+                    type="arc_check",
+                    run_id=event.run_id,
+                    arc=arc_model(event),
+                )
+            )
+        else:
+            trace.append(
+                TraceEventModel(
+                    sequence=event.sequence,
+                    type=event.action,
+                    run_id=event.run_id,
+                    search=search_model(event),
+                )
+            )
+
+    return SolveResponse(
+        solved=result.solved,
+        board=result.board.grid,
+        steps=[arc_model(step) for step in result.steps],
+        search_steps=[search_model(step) for step in result.search_steps],
+        trace=trace,
+        time_ms=result.time_ms,
+    )

@@ -27,21 +27,31 @@ Arc = tuple[Cell, Cell]
 
 @dataclass
 class ArcStep:
-    """One REVISE(Xi, Xj) that removed at least one value from Di."""
+    """One processed AC-3 queue entry, whether or not it changed a domain."""
     xi: Cell
     xj: Cell
     removed: list[int] = field(default_factory=list)
     domain_after: list[int] = field(default_factory=list)
-    depth: int = 0  # search depth when it happened (0 = preprocessing)
+    depth: int = 0
+    id: str = ""
+    sequence: int = 0
+    run_id: int = 0
+    domain_before: list[int] = field(default_factory=list)
+    queue_added: list[Arc] = field(default_factory=list)
+    parent_step_id: str | None = None
+    changed: bool = False
+    contradiction: bool = False
 
 
 @dataclass
 class SearchStep:
-    """One node in the search part of the tree."""
+    """One assignment or backtrack, ordered with the arc-check trace."""
     action: str  # "assign" | "backtrack"
     cell: Cell
     value: int
     depth: int
+    sequence: int = 0
+    run_id: int | None = None
 
 
 @dataclass
@@ -51,6 +61,7 @@ class ACResult:
     steps: list[ArcStep]
     search_steps: list[SearchStep]
     time_ms: float
+    trace: list[ArcStep | SearchStep] = field(default_factory=list)
 
 
 class ArcConsistencySolver:
@@ -58,14 +69,17 @@ class ArcConsistencySolver:
         self.csp = SudokuCSP(board)
         self.steps: list[ArcStep] = []
         self.search_steps: list[SearchStep] = []
+        self.trace: list[ArcStep | SearchStep] = []
         self.depth = 0
+        self._sequence = 0
+        self._next_run_id = 1
 
     # ---------- Arc consistency (slide 32) ----------
 
     def revise(self, xi: Cell, xj: Cell) -> bool:
         """Remove each x in Di that has no y in Dj with x != y.
 
-        Returns True if Di was changed. Logs an ArcStep when it does.
+        Returns True if Di was changed. The caller records every checked arc.
         """
         di = self.csp.domains[xi]
         dj = self.csp.domains[xj]
@@ -81,22 +95,9 @@ class ArcConsistencySolver:
             if not has_support:
                 removed.append(value)
 
-        if not removed:
-            return False
-
         for value in removed:
             di.remove(value)
-
-        self.steps.append(
-            ArcStep(
-                xi=xi,
-                xj=xj,
-                removed=sorted(removed),
-                domain_after=sorted(di),
-                depth=self.depth,
-            )
-        )
-        return True
+        return bool(removed)
 
     def ac3(self, queue: deque[Arc] | None = None) -> bool:
         """AC-3 with a queue of arcs.
@@ -105,22 +106,58 @@ class ArcConsistencySolver:
         When REVISE(Xi, Xj) changes Di, add (Xk, Xi) for every neighbor Xk != Xj.
         Returns False if some domain becomes empty (inconsistent).
         """
-        if queue is None:
-            pending = deque(self.csp.get_arcs())
-        else:
-            pending = queue
+        run_id = self._next_run_id
+        self._next_run_id += 1
+        initial_arcs = self.csp.get_arcs() if queue is None else list(queue)
+        # Keep the arc that caused each queue insertion. Initial queue entries
+        # have no parent; re-enqueued entries point to the revision that added them.
+        pending: deque[tuple[Arc, str | None]] = deque(
+            (arc, None) for arc in initial_arcs
+        )
 
         while pending:
-            xi, xj = pending.popleft()
-            if self.revise(xi, xj):
-                if not self.csp.domains[xi]:
-                    return False
+            (xi, xj), parent_step_id = pending.popleft()
+            domain_before = sorted(self.csp.domains[xi])
+            self.revise(xi, xj)
+            domain_after = sorted(self.csp.domains[xi])
+            removed = sorted(set(domain_before) - set(domain_after))
+            contradiction = not domain_after
 
+            self._sequence += 1
+            step_id = f"arc-{self._sequence}"
+            queue_added: list[Arc] = []
+            if removed and not contradiction:
                 # A smaller Di can affect every neighbor except the cell that
                 # was just used to revise it.
-                for neighbor in self.csp.neighbors[xi]:
-                    if neighbor != xj:
-                        pending.append((neighbor, xi))
+                queue_added = [
+                    (neighbor, xi)
+                    for neighbor in sorted(self.csp.neighbors[xi])
+                    if neighbor != xj
+                ]
+
+            step = ArcStep(
+                id=step_id,
+                sequence=self._sequence,
+                run_id=run_id,
+                xi=xi,
+                xj=xj,
+                domain_before=domain_before,
+                removed=removed,
+                domain_after=domain_after,
+                queue_added=queue_added,
+                parent_step_id=parent_step_id,
+                changed=bool(removed),
+                contradiction=contradiction,
+                depth=self.depth,
+            )
+            self.steps.append(step)
+            self.trace.append(step)
+
+            if contradiction:
+                return False
+
+            for arc in queue_added:
+                pending.append((arc, step_id))
 
         for cell in self.csp.variables:
             if not self.csp.domains[cell]:
@@ -180,9 +217,19 @@ class ArcConsistencySolver:
             saved = self._snapshot()
             self.depth += 1
             self.csp.domains[cell] = {value}
+            inference_run_id = self._next_run_id
+            self._sequence += 1
             self.search_steps.append(
-                SearchStep(action="assign", cell=cell, value=value, depth=self.depth)
+                SearchStep(
+                    sequence=self._sequence,
+                    action="assign",
+                    cell=cell,
+                    value=value,
+                    depth=self.depth,
+                    run_id=inference_run_id,
+                )
             )
+            self.trace.append(self.search_steps[-1])
 
             # The new assignment can constrain every neighbor of this cell.
             queue = deque()
@@ -192,9 +239,18 @@ class ArcConsistencySolver:
             if self.ac3(queue) and self._backtrack():
                 return True
 
+            self._sequence += 1
             self.search_steps.append(
-                SearchStep(action="backtrack", cell=cell, value=value, depth=self.depth)
+                SearchStep(
+                    sequence=self._sequence,
+                    action="backtrack",
+                    cell=cell,
+                    value=value,
+                    depth=self.depth,
+                    run_id=inference_run_id,
+                )
             )
+            self.trace.append(self.search_steps[-1])
             self._restore(saved)
             self.depth -= 1
 
@@ -245,5 +301,6 @@ class ArcConsistencySolver:
             board=self.csp.board,
             steps=self.steps,
             search_steps=self.search_steps,
+            trace=self.trace,
             time_ms=elapsed_ms,
         )

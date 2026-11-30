@@ -3,12 +3,29 @@ import { Component, OnDestroy, OnInit, inject } from '@angular/core';
 import { ActivatedRoute } from '@angular/router';
 import { Subscription } from 'rxjs';
 import {
+  ArcTraceStep,
   Difficulty,
-  PlaybackStep,
+  SearchTraceStep,
+  SolveTraceEvent,
   SudokuApiService
 } from '../services/sudoku-api.service';
 
 type Mode = 'auto' | 'custom' | 'play';
+
+interface ArcTreeNode {
+  step: ArcTraceStep;
+  children: ArcTreeNode[];
+}
+
+interface ArcRunView {
+  runId: number;
+  initial: boolean;
+  assignment: SearchTraceStep | null;
+  state: 'active' | 'failed' | 'solution' | 'neutral';
+  activeArcId: string | null;
+  roots: ArcTreeNode[];
+  childRuns: ArcRunView[];
+}
 
 const PREVIEW_BOARD = [
   [5, 3, 0, 0, 7, 0, 0, 0, 0],
@@ -34,6 +51,7 @@ export class Workspace implements OnInit, OnDestroy {
   private readonly api = inject(SudokuApiService);
   private routeSubscription?: Subscription;
   private playbackTimer?: number;
+  private readonly expandedArcIds = new Set<string>();
 
   readonly indexes = [0, 1, 2, 3, 4, 5, 6, 7, 8];
   readonly digits = [1, 2, 3, 4, 5, 6, 7, 8, 9];
@@ -54,9 +72,15 @@ export class Workspace implements OnInit, OnDestroy {
   statusMessage = '';
   solveTimeMs: number | null = null;
   solvable: boolean | null = null;
-  playbackSteps: PlaybackStep[] = [];
+  playbackEvents: SolveTraceEvent[] = [];
   playbackBoard = this.copyBoard(PREVIEW_BOARD);
   playbackStart = this.copyBoard(PREVIEW_BOARD);
+  finalSolutionBoard: number[][] | null = null;
+  treeRuns: ArcRunView[] = [];
+  treeLoaded = false;
+  treeSolved: boolean | null = null;
+  treeZoom = 1;
+  activeTreeRunId: number | null = null;
   currentStepIndex = 0;
   isPlaying = false;
   playbackSpeed = '1x';
@@ -95,18 +119,27 @@ export class Workspace implements OnInit, OnDestroy {
   }
 
   get playbackSegmentsFilled(): number {
-    if (this.playbackSteps.length === 0) return 0;
-    return Math.ceil((this.currentStepIndex / this.playbackSteps.length) * 9);
+    if (this.playbackEvents.length === 0) return 0;
+    return Math.ceil((this.currentStepIndex / this.playbackEvents.length) * 9);
   }
 
   get selectedValue(): number {
     return this.board[this.selectedCell[0]][this.selectedCell[1]];
   }
 
-  get currentStep(): PlaybackStep | null {
-    if (this.currentStepIndex === 0) return null;
-    return this.playbackSteps[this.currentStepIndex - 1] ?? null;
+  get currentStep(): SearchTraceStep | null {
+    for (let index = this.currentStepIndex - 1; index >= 0; index -= 1) {
+      const event = this.playbackEvents[index];
+      if (event.search) return event.search;
+    }
+    return null;
   }
+
+  get visibleEvents(): SolveTraceEvent[] {
+    return this.playbackEvents.slice(0, this.currentStepIndex);
+  }
+
+  get activeRunId(): number | null { return this.activeTreeRunId; }
 
   get digitCounts(): number[] {
     const counts = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
@@ -122,7 +155,13 @@ export class Workspace implements OnInit, OnDestroy {
     this.clearMessages();
     this.solveTimeMs = null;
     this.solvable = null;
-    this.playbackSteps = [];
+    this.playbackEvents = [];
+    this.finalSolutionBoard = null;
+    this.treeLoaded = false;
+    this.treeRuns = [];
+    this.treeSolved = null;
+    this.activeTreeRunId = null;
+    this.expandedArcIds.clear();
     this.currentStepIndex = 0;
     this.undoStack = [];
     this.isInputLocked = false;
@@ -164,7 +203,7 @@ export class Workspace implements OnInit, OnDestroy {
         this.setBoard(result.board);
         this.playbackStart = this.copyBoard(result.board);
         this.playbackBoard = this.copyBoard(result.board);
-        this.playbackSteps = [];
+        this.resetTreeData();
         this.currentStepIndex = 0;
         this.undoStack = [];
         this.solveTimeMs = null;
@@ -187,7 +226,7 @@ export class Workspace implements OnInit, OnDestroy {
     this.setBoard(this.startingBoard);
     this.playbackStart = this.copyBoard(this.board);
     this.playbackBoard = this.copyBoard(this.board);
-    this.playbackSteps = [];
+    this.resetTreeData();
     this.currentStepIndex = 0;
     this.undoStack = [];
     this.solveTimeMs = null;
@@ -202,6 +241,8 @@ export class Workspace implements OnInit, OnDestroy {
     this.isBusy = true;
     this.errorMessage = '';
     this.stopPlayback();
+    this.resetTreeData();
+    this.currentStepIndex = 0;
     const inputBoard = this.copyBoard(this.board);
     this.startingBoard = this.copyBoard(inputBoard);
     this.playbackStart = this.copyBoard(inputBoard);
@@ -210,15 +251,19 @@ export class Workspace implements OnInit, OnDestroy {
       next: (result) => {
         this.solveTimeMs = result.timeMs;
         this.solvable = result.solved;
-        this.playbackSteps = result.searchSteps;
+        this.playbackEvents = result.trace;
+        this.finalSolutionBoard = this.copyBoard(result.board);
+        this.treeLoaded = true;
+        this.treeSolved = result.solved;
         this.currentStepIndex = 0;
         this.playbackBoard = this.copyBoard(inputBoard);
         this.fixedCells = this.createFixedCells(inputBoard);
+        this.rebuildTreeState();
 
         if (!result.solved) {
           this.errorMessage = 'UNSOLVABLE BOARD — NO VALID SOLUTION';
           this.statusMessage = 'Solver could not complete this puzzle';
-        } else if (this.playbackSteps.length === 0) {
+        } else if (this.playbackEvents.length === 0) {
           this.playbackBoard = this.copyBoard(result.board);
           this.statusMessage = 'BOARD SOLVED · no search playback steps returned';
         } else {
@@ -346,7 +391,7 @@ export class Workspace implements OnInit, OnDestroy {
 
   isBacktrackCell(row: number, col: number): boolean {
     const step = this.currentStep;
-    return step !== null && step.action === 'BACKTRACK'
+    return step !== null && step.action === 'backtrack'
       && step.cell[0] === row && step.cell[1] === col;
   }
 
@@ -385,44 +430,48 @@ export class Workspace implements OnInit, OnDestroy {
   togglePlayback(): void {
     if (this.isPlaying) {
       this.stopPlayback();
-    } else if (this.currentStepIndex < this.playbackSteps.length) {
+    } else if (this.currentStepIndex < this.playbackEvents.length) {
       this.isPlaying = true;
       this.startPlaybackTimer();
     }
   }
 
   stepForward(): void {
-    if (this.currentStepIndex >= this.playbackSteps.length) {
+    if (this.currentStepIndex >= this.playbackEvents.length) {
       this.stopPlayback();
       return;
     }
     this.currentStepIndex += 1;
     this.applySteps(this.currentStepIndex);
-    if (this.currentStepIndex >= this.playbackSteps.length) this.stopPlayback();
+    this.rebuildTreeState();
+    if (this.currentStepIndex >= this.playbackEvents.length) this.stopPlayback();
   }
 
   stepBack(): void {
     this.stopPlayback();
     if (this.currentStepIndex > 0) this.currentStepIndex -= 1;
     this.applySteps(this.currentStepIndex);
+    this.rebuildTreeState();
   }
 
   resetPlayback(): void {
     this.stopPlayback();
     this.currentStepIndex = 0;
     this.playbackBoard = this.copyBoard(this.playbackStart);
+    this.rebuildTreeState();
   }
 
   seekPlayback(event: Event): void {
     this.stopPlayback();
     this.currentStepIndex = Number((event.target as HTMLInputElement).value);
     this.applySteps(this.currentStepIndex);
+    this.rebuildTreeState();
   }
 
   private startPlaybackTimer(): void {
     this.stopPlayback();
     if (this.playbackSpeed === 'Instant') {
-      while (this.currentStepIndex < this.playbackSteps.length) this.stepForward();
+      while (this.currentStepIndex < this.playbackEvents.length) this.stepForward();
       return;
     }
     let delay = 650;
@@ -443,12 +492,153 @@ export class Workspace implements OnInit, OnDestroy {
   private applySteps(count: number): void {
     this.playbackBoard = this.copyBoard(this.playbackStart);
     for (let index = 0; index < count; index += 1) {
-      const step = this.playbackSteps[index];
-      const row = step.cell[0];
-      const col = step.cell[1];
-      if (step.action === 'ASSIGN') this.playbackBoard[row][col] = step.value;
+      const search = this.playbackEvents[index]?.search;
+      if (!search) continue;
+      const [row, col] = search.cell;
+      if (search.action === 'assign') this.playbackBoard[row][col] = search.value;
       else this.playbackBoard[row][col] = 0;
     }
+    if (count === this.playbackEvents.length && this.treeSolved && this.finalSolutionBoard) {
+      this.playbackBoard = this.copyBoard(this.finalSolutionBoard);
+    }
+  }
+
+  private resetTreeData(): void {
+    this.playbackEvents = [];
+    this.finalSolutionBoard = null;
+    this.treeRuns = [];
+    this.treeLoaded = false;
+    this.treeSolved = null;
+    this.activeTreeRunId = null;
+    this.expandedArcIds.clear();
+  }
+
+  private rebuildTreeState(): void {
+    if (!this.treeLoaded) {
+      this.treeRuns = [];
+      this.activeTreeRunId = null;
+      return;
+    }
+
+    const firstArc = this.playbackEvents.find((event) => event.arc)?.arc;
+    const initialRunId = firstArc?.run_id ?? 1;
+    const initialRun: ArcRunView = {
+      runId: initialRunId,
+      initial: true,
+      assignment: null,
+      state: 'active',
+      activeArcId: null,
+      roots: [],
+      childRuns: []
+    };
+    const runById = new Map<number, ArcRunView>([[initialRunId, initialRun]]);
+    const arcByRun = new Map<number, Map<string, ArcTreeNode>>();
+    const assignmentStack: ArcRunView[] = [];
+    let activeRun = initialRun;
+
+    const ensureRun = (runId: number | null): ArcRunView => {
+      const id = runId ?? initialRunId;
+      const existing = runById.get(id);
+      if (existing) return existing;
+      const run: ArcRunView = {
+        runId: id,
+        initial: false,
+        assignment: null,
+        state: 'neutral',
+        activeArcId: null,
+        roots: [],
+        childRuns: []
+      };
+      runById.set(id, run);
+      return run;
+    };
+
+    for (const event of this.visibleEvents) {
+      if (event.type === 'assign' && event.search) {
+        const run = ensureRun(event.run_id);
+        run.assignment = event.search;
+        run.state = 'active';
+        const parent = assignmentStack[assignmentStack.length - 1] ?? initialRun;
+        parent.childRuns.push(run);
+        assignmentStack.push(run);
+        activeRun = run;
+      } else if (event.type === 'arc_check' && event.arc) {
+        const arc = event.arc;
+        const run = ensureRun(event.run_id);
+        const node: ArcTreeNode = { step: arc, children: [] };
+        let runNodes = arcByRun.get(run.runId);
+        if (!runNodes) {
+          runNodes = new Map<string, ArcTreeNode>();
+          arcByRun.set(run.runId, runNodes);
+        }
+        const parentNode = arc.parent_step_id
+          ? runNodes.get(arc.parent_step_id)
+          : undefined;
+        if (parentNode) parentNode.children.push(node);
+        else run.roots.push(node);
+        runNodes.set(arc.id, node);
+        run.state = 'active';
+        run.activeArcId = arc.id;
+        activeRun = run;
+      } else if (event.type === 'backtrack' && event.search) {
+        const failedRun = ensureRun(event.run_id);
+        failedRun.state = 'failed';
+        failedRun.activeArcId = null;
+        const stackIndex = assignmentStack.findIndex((run) => run.runId === failedRun.runId);
+        if (stackIndex >= 0) assignmentStack.splice(stackIndex, 1);
+        activeRun = assignmentStack[assignmentStack.length - 1] ?? initialRun;
+        if (activeRun.state !== 'failed') activeRun.state = 'active';
+      }
+    }
+
+    if (this.currentStepIndex === this.playbackEvents.length) {
+      if (this.treeSolved) {
+        if (assignmentStack.length === 0) initialRun.state = 'solution';
+        for (const run of assignmentStack) run.state = 'solution';
+      } else {
+        initialRun.state = 'failed';
+      }
+    }
+
+    this.treeRuns = [initialRun];
+    this.activeTreeRunId = activeRun.runId;
+  }
+
+  formatCell(cell: [number, number]): string {
+    return `R${cell[0] + 1}C${cell[1] + 1}`;
+  }
+
+  formatDomain(domain: number[]): string {
+    return `{${domain.join(', ')}}`;
+  }
+
+  isArcExpanded(id: string): boolean {
+    return this.expandedArcIds.has(id);
+  }
+
+  toggleArcDetails(id: string): void {
+    if (this.expandedArcIds.has(id)) this.expandedArcIds.delete(id);
+    else this.expandedArcIds.add(id);
+  }
+
+  runTitle(run: ArcRunView): string {
+    if (run.initial) return 'INITIAL AC-3 RUN — STARTS WITH ALL 1,620 ARCS';
+    const step = run.assignment;
+    return step
+      ? `SEARCH TRIES ${this.formatCell(step.cell)} = ${step.value}`
+      : `AC-3 RUN ${run.runId}`;
+  }
+
+  zoomTree(amount: number): void {
+    this.treeZoom = Math.min(1.5, Math.max(0.65, Number((this.treeZoom + amount).toFixed(2))));
+  }
+
+  resetTreeZoom(): void { this.treeZoom = 1; }
+
+  centerOnActiveRun(): void {
+    if (this.activeTreeRunId === null) return;
+    document.querySelector(`[data-run-id="${this.activeTreeRunId}"]`)
+      ?.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'center' });
   }
 
   private setBoard(board: number[][]): void {

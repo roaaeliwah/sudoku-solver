@@ -135,35 +135,37 @@
 
       <ng-container *ngIf="mode !== 'play'; else playStatus">
         <div class="panel-divider"></div>
-        <div class="section-title">STEP PLAYBACK <span>{{ currentStepIndex }} / {{ playbackSteps.length }}</span></div>
+        <div class="section-title">STEP PLAYBACK <span>{{ currentStepIndex }} / {{ playbackEvents.length }}</span></div>
         <div class="playback-buttons">
-          <button type="button" aria-label="Play or pause" (click)="togglePlayback()" [disabled]="playbackSteps.length === 0">
+          <button type="button" aria-label="Play or pause" (click)="togglePlayback()" [disabled]="playbackEvents.length === 0">
             {{ isPlaying ? '||' : '>' }}
           </button>
           <button type="button" aria-label="Step backward" (click)="stepBack()" [disabled]="currentStepIndex === 0">&lt;&lt;</button>
-          <button type="button" aria-label="Step forward" (click)="stepForward()" [disabled]="currentStepIndex >= playbackSteps.length">&gt;&gt;</button>
-          <button type="button" aria-label="Reset playback" (click)="resetPlayback()" [disabled]="playbackSteps.length === 0">RESET</button>
+          <button type="button" aria-label="Step forward" (click)="stepForward()" [disabled]="currentStepIndex >= playbackEvents.length">&gt;&gt;</button>
+          <button type="button" aria-label="Reset playback" (click)="resetPlayback()" [disabled]="playbackEvents.length === 0">RESET</button>
           <select aria-label="Playback speed" [value]="playbackSpeed" (change)="setPlaybackSpeed($event)">
             <option>0.5x</option><option>1x</option><option>2x</option><option>Instant</option>
           </select>
         </div>
-        <input class="step-scrubber" type="range" min="0" [max]="playbackSteps.length"
+        <input class="step-scrubber" type="range" min="0" [max]="playbackEvents.length"
           [value]="currentStepIndex" (input)="seekPlayback($event)" aria-label="Playback position">
-        <div class="scrubber-labels"><span>START</span><span>{{ currentStepIndex }} / {{ playbackSteps.length }}</span><span>END</span></div>
+        <div class="scrubber-labels"><span>START</span><span>{{ currentStepIndex }} / {{ playbackEvents.length }}</span><span>END</span></div>
         <div class="health-bar playback-bar" aria-label="Step playback progress">
           <span *ngFor="let segment of indexes" [class.filled]="segment < playbackSegmentsFilled"></span>
         </div>
 
-        <div class="step-log-heading"><span>LIVE STEP LOG</span><span>{{ playbackSteps.length }} EVENTS</span></div>
+        <div class="step-log-heading"><span>LIVE STEP LOG</span><span>{{ visibleEvents.length }} / {{ playbackEvents.length }} EVENTS</span></div>
         <div class="step-log" aria-live="polite">
-          <div class="empty-log" *ngIf="playbackSteps.length === 0">SOLVE A BOARD TO LOAD THE STEP SEQUENCE</div>
-          <div class="step-row" *ngFor="let step of playbackSteps; let stepIndex = index"
+          <div class="empty-log" *ngIf="playbackEvents.length === 0">SOLVE A BOARD TO LOAD THE STEP SEQUENCE</div>
+          <div class="step-row" *ngFor="let event of visibleEvents; let stepIndex = index"
             [class.active-step]="stepIndex === currentStepIndex - 1"
-            [class.backtrack-step]="step.action === 'BACKTRACK'">
-            <span class="step-number">{{ (stepIndex + 1).toString().padStart(2, '0') }}</span>
-            <span class="step-badge">{{ step.action }}</span>
-            <span class="step-target">R{{ step.cell[0] + 1 }} C{{ step.cell[1] + 1 }}</span>
-            <span class="step-value">{{ step.action === 'BACKTRACK' ? '-' : '+' }}{{ step.value }}</span>
+            [class.backtrack-step]="event.type === 'backtrack' || event.arc?.contradiction">
+            <span class="step-number">{{ event.sequence.toString().padStart(2, '0') }}</span>
+            <span class="step-badge">{{ event.type | uppercase }}</span>
+            <span class="step-target" *ngIf="event.arc">{{ formatCell(event.arc.xi) }} → {{ formatCell(event.arc.xj) }}</span>
+            <span class="step-target" *ngIf="event.search">{{ formatCell(event.search.cell) }}</span>
+            <span class="step-value" *ngIf="event.arc">{{ event.arc.changed ? '-' + formatDomain(event.arc.removed) : '—' }}</span>
+            <span class="step-value" *ngIf="event.search">{{ event.search.action === 'backtrack' ? '-' : '+' }}{{ event.search.value }}</span>
           </div>
         </div>
       </ng-container>
@@ -187,4 +189,97 @@
       </ng-template>
     </aside>
   </div>
+
+  <section class="arc-tree-panel" *ngIf="treeLoaded" aria-label="Arc consistency search tree">
+    <div class="tree-panel-heading">
+      <div class="tree-title"><span class="tree-title-mark"></span> ARC CONSISTENCY SEARCH TREE</div>
+      <div class="tree-tools">
+        <button type="button" aria-label="Zoom out" (click)="zoomTree(-0.1)">−</button>
+        <span>{{ (treeZoom * 100).toFixed(0) }}%</span>
+        <button type="button" aria-label="Zoom in" (click)="zoomTree(0.1)">+</button>
+        <button type="button" (click)="resetTreeZoom()">RESET ZOOM</button>
+        <button type="button" (click)="centerOnActiveRun()">CENTER ACTIVE RUN</button>
+      </div>
+    </div>
+    <div class="tree-legend">
+      <span><i class="legend-active"></i> ACTIVE / SOLUTION</span>
+      <span><i class="legend-failed"></i> FAILED BRANCH</span>
+      <span><i class="legend-revised"></i> DOMAIN REVISED</span>
+      <span><i class="legend-unchanged"></i> NO CHANGE</span>
+    </div>
+    <div class="tree-viewport">
+      <div class="tree-canvas" [style.zoom]="treeZoom">
+        <ng-container *ngFor="let run of treeRuns">
+          <ng-container *ngTemplateOutlet="runTemplate; context: { $implicit: run }"></ng-container>
+        </ng-container>
+      </div>
+      <div class="tree-empty" *ngIf="treeRuns.length === 0">TRACE READY · ADVANCE PLAYBACK TO REVEAL THE AC-3 QUEUE</div>
+    </div>
+  </section>
+
+  <ng-template #runTemplate let-run>
+    <section class="tree-run" [ngClass]="'run-' + run.state" [attr.data-run-id]="run.runId">
+      <header class="run-header">
+        <span class="run-badge">RUN {{ run.runId }}</span>
+        <strong>{{ runTitle(run) }}</strong>
+        <span class="run-state">{{ run.state | uppercase }}</span>
+      </header>
+      <div class="run-start-marker">
+        <span>{{ run.initial ? 'INITIAL QUEUE · ALL 1,620 DIRECTED ARCS' : 'AC-3 QUEUE · ARCS FROM ASSIGNED CELL' }}</span>
+        <small>{{ run.roots.length }} ROOT ARC EVENTS REVEALED</small>
+      </div>
+      <div class="arc-root-list" *ngIf="run.roots.length; else waitingArcs">
+        <ng-container *ngFor="let arcNode of run.roots">
+          <ng-container *ngTemplateOutlet="arcTemplate; context: { $implicit: arcNode, run: run }"></ng-container>
+        </ng-container>
+      </div>
+      <ng-template #waitingArcs>
+        <div class="queue-waiting">WAITING FOR FIRST ARC CHECK…</div>
+      </ng-template>
+      <div class="run-children" *ngIf="run.childRuns.length">
+        <span class="branch-caption">SEARCH CONTINUES FROM THIS RUN</span>
+        <div class="run-child-list">
+          <ng-container *ngFor="let childRun of run.childRuns">
+            <ng-container *ngTemplateOutlet="runTemplate; context: { $implicit: childRun }"></ng-container>
+          </ng-container>
+        </div>
+      </div>
+    </section>
+  </ng-template>
+
+  <ng-template #arcTemplate let-node let-run="run">
+    <div class="arc-tree-branch">
+      <article class="arc-card"
+        [class.arc-active]="run.activeArcId === node.step.id"
+        [class.arc-unchanged]="!node.step.changed && !node.step.contradiction"
+        [class.arc-contradiction]="node.step.contradiction"
+        [attr.id]="'arc-' + node.step.id">
+        <div class="arc-card-heading">
+          <span class="arc-sequence">#{{ node.step.sequence }}</span>
+          <strong>ARC: {{ formatCell(node.step.xi) }} → {{ formatCell(node.step.xj) }}</strong>
+          <button type="button" class="arc-expand" [attr.aria-expanded]="isArcExpanded(node.step.id)"
+            (click)="toggleArcDetails(node.step.id)">{{ isArcExpanded(node.step.id) ? '−' : '+' }}</button>
+        </div>
+        <div class="arc-domain-line">{{ formatCell(node.step.xi) }}: {{ formatDomain(node.step.domain_before) }} → {{ formatDomain(node.step.domain_after) }}</div>
+        <div class="arc-result-line" *ngIf="node.step.contradiction">CONTRADICTION · EMPTY DOMAIN</div>
+        <div class="arc-result-line" *ngIf="!node.step.contradiction && node.step.changed">REMOVED: {{ formatDomain(node.step.removed) }}</div>
+        <div class="arc-result-line no-change" *ngIf="!node.step.contradiction && !node.step.changed">NO DOMAIN CHANGE</div>
+        <div class="arc-drawer" *ngIf="isArcExpanded(node.step.id)">
+          <div class="drawer-title">ARCS ENQUEUED BY THIS REVISION</div>
+          <div class="queued-arc" *ngFor="let queued of node.step.queue_added">
+            {{ formatCell(queued[0]) }} → {{ formatCell(queued[1]) }}
+          </div>
+          <div class="queued-none" *ngIf="node.step.queue_added.length === 0">NO NEW ARCS QUEUED</div>
+        </div>
+      </article>
+      <div class="arc-children" *ngIf="node.children.length">
+        <div class="arc-connector-caption">ENQUEUED THESE ARCS <span>▼</span></div>
+        <div class="arc-child-list">
+          <ng-container *ngFor="let child of node.children">
+            <ng-container *ngTemplateOutlet="arcTemplate; context: { $implicit: child, run: run }"></ng-container>
+          </ng-container>
+        </div>
+      </div>
+    </div>
+  </ng-template>
 </section>

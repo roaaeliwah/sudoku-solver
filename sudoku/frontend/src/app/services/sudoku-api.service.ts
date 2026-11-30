@@ -23,10 +23,44 @@ export interface PlaybackStep {
   depth: number;
 }
 
+export interface ArcTraceStep {
+  id: string;
+  sequence: number;
+  run_id: number;
+  xi: [number, number];
+  xj: [number, number];
+  domain_before: number[];
+  removed: number[];
+  domain_after: number[];
+  queue_added: [[number, number], [number, number]][];
+  parent_step_id: string | null;
+  changed: boolean;
+  contradiction: boolean;
+  depth: number;
+}
+
+export interface SearchTraceStep {
+  action: 'assign' | 'backtrack';
+  sequence: number;
+  run_id: number | null;
+  cell: [number, number];
+  value: number;
+  depth: number;
+}
+
+export interface SolveTraceEvent {
+  sequence: number;
+  type: 'arc_check' | 'assign' | 'backtrack';
+  run_id: number | null;
+  arc?: ArcTraceStep;
+  search?: SearchTraceStep;
+}
+
 export interface SolveResult {
   solved: boolean;
   board: number[][];
   searchSteps: PlaybackStep[];
+  trace: SolveTraceEvent[];
   timeMs: number;
 }
 
@@ -35,12 +69,25 @@ interface BackendSearchStep {
   cell: [number, number];
   value: number;
   depth: number;
+  sequence: number;
+  run_id: number | null;
+}
+
+interface BackendArcStep extends ArcTraceStep {}
+
+interface BackendTraceEvent {
+  sequence: number;
+  type: 'arc_check' | 'assign' | 'backtrack';
+  run_id: number | null;
+  arc?: BackendArcStep;
+  search?: BackendSearchStep;
 }
 
 interface BackendSolveResult {
   solved: boolean;
   board: number[][];
   search_steps?: BackendSearchStep[];
+  trace?: BackendTraceEvent[];
   time_ms: number;
 }
 
@@ -99,6 +146,13 @@ export class SudokuApiService {
           solved: result.solved,
           board: result.board,
           searchSteps,
+          trace: (result.trace ?? []).map((event) => ({
+            sequence: event.sequence,
+            type: event.type,
+            run_id: event.run_id,
+            arc: event.arc,
+            search: event.search as SearchTraceStep | undefined
+          })),
           timeMs: result.time_ms
         };
       })
