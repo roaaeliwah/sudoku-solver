@@ -212,6 +212,8 @@ kbd { padding: 1px 3px; color: #f6c344; background: #141522; border: 1px solid #
 .tree-tools button { min-height: 25px; padding: 3px 6px; color: #171821; background: #dfcfb5; border: 3px solid #0d0e15; box-shadow: inset 2px 2px 0 #f5ecdc, inset -2px -3px 0 #9e8e76, 2px 2px 0 #0d0e15; cursor: pointer; font: 6px var(--pixel); }
 .tree-tools button:first-of-type, .tree-tools button:nth-of-type(2) { min-width: 25px; padding-inline: 3px; font-size: 10px; }
 .tree-tools button:hover { background: #f6c344; }
+.tree-tools button:disabled { opacity: .45; cursor: not-allowed; }
+.tree-zoom-slider { width: 100px; accent-color: #f6c344; cursor: pointer; }
 .tree-legend { display: flex; gap: 12px; flex-wrap: wrap; padding: 9px 2px; color: #d7c7ae; font: 11px var(--terminal); }
 .tree-legend span { display: inline-flex; align-items: center; gap: 5px; }
 .tree-legend i { width: 9px; height: 9px; display: inline-block; border: 2px solid #0d0e15; }

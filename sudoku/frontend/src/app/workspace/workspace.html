@@ -48,12 +48,13 @@
             <span></span><b>{{ liveCheck ? 'ON' : 'OFF' }}</b>
           </button>
         </div>
-        <button class="button button-gold undo-button" [class.needs-undo]="isInputLocked"
-          type="button" (click)="undo()" [disabled]="undoStack.length === 0">
-          UNDO STEP
-        </button>
         <div class="panel-divider compact-divider"></div>
       </ng-container>
+
+      <button *ngIf="mode !== 'auto'" class="button button-gold undo-button" [class.needs-undo]="isInputLocked"
+        type="button" (click)="undo()" [disabled]="undoStack.length === 0 || isBusy">
+        {{ mode === 'play' ? 'UNDO STEP' : 'UNDO ENTRY' }}
+      </button>
 
       <ng-template #digitBankTitle>
         <div class="section-title">DIGIT BANK <span>1-9</span></div>
@@ -65,7 +66,7 @@
           <b>{{ digit }}</b><small>{{ 9 - digitCounts[digit] }} LEFT</small>
         </button>
       </div>
-      <p class="keyboard-hint">KEYS: <kbd>1-9</kbd> ENTER / <kbd>ARROWS</kbd> MOVE / <kbd>DEL</kbd> CLEAR</p>
+      <p class="keyboard-hint">TYPE <kbd>1-9</kbd> / <kbd>ARROWS</kbd> MOVE / <kbd>DEL</kbd> CLEAR</p>
 
       <div class="panel-note" *ngIf="mode === 'custom'">
         Select a cell, then enter a digit. Clues lock when you solve.
@@ -135,9 +136,10 @@
 
       <ng-container *ngIf="mode !== 'play'; else playStatus">
         <div class="panel-divider"></div>
-        <div class="section-title">STEP PLAYBACK <span>{{ currentStepIndex }} / {{ playbackEvents.length }}</span></div>
+        <div class="section-title">STEP PLAYBACK <span>{{ currentStepIndex }} / {{ playbackEvents.length }} STEPS</span></div>
         <div class="playback-buttons">
-          <button type="button" aria-label="Play or pause" (click)="togglePlayback()" [disabled]="playbackEvents.length === 0">
+          <button type="button" aria-label="Play or pause" (click)="togglePlayback()"
+            [disabled]="playbackEvents.length === 0 || (!isPlaying && currentStepIndex >= playbackEvents.length)">
             {{ isPlaying ? '||' : '>' }}
           </button>
           <button type="button" aria-label="Step backward" (click)="stepBack()" [disabled]="currentStepIndex === 0">&lt;&lt;</button>
@@ -154,7 +156,7 @@
           <span *ngFor="let segment of indexes" [class.filled]="segment < playbackSegmentsFilled"></span>
         </div>
 
-        <div class="step-log-heading"><span>LIVE STEP LOG</span><span>{{ visibleEvents.length }} / {{ playbackEvents.length }} EVENTS</span></div>
+        <div class="step-log-heading"><span>LIVE STEP LOG</span><span>{{ visibleEvents.length }} / {{ playbackEvents.length }} STEPS</span></div>
         <div class="step-log" aria-live="polite">
           <div class="empty-log" *ngIf="playbackEvents.length === 0">SOLVE A BOARD TO LOAD THE STEP SEQUENCE</div>
           <div class="step-row" *ngFor="let event of visibleEvents; let stepIndex = index"
@@ -194,9 +196,11 @@
     <div class="tree-panel-heading">
       <div class="tree-title"><span class="tree-title-mark"></span> ARC CONSISTENCY SEARCH TREE</div>
       <div class="tree-tools">
-        <button type="button" aria-label="Zoom out" (click)="zoomTree(-0.1)">−</button>
+        <button type="button" aria-label="Zoom out" (click)="zoomTree(-0.1)" [disabled]="treeZoom <= 0.4">−</button>
         <span>{{ (treeZoom * 100).toFixed(0) }}%</span>
-        <button type="button" aria-label="Zoom in" (click)="zoomTree(0.1)">+</button>
+        <input class="tree-zoom-slider" type="range" min="40" max="200" step="5"
+          [value]="treeZoom * 100" (input)="setTreeZoom($event)" aria-label="Tree zoom level">
+        <button type="button" aria-label="Zoom in" (click)="zoomTree(0.1)" [disabled]="treeZoom >= 2">+</button>
         <button type="button" (click)="resetTreeZoom()">RESET ZOOM</button>
         <button type="button" (click)="centerOnActiveRun()">CENTER ACTIVE RUN</button>
       </div>
@@ -205,7 +209,7 @@
       <span><i class="legend-active"></i> ACTIVE / SOLUTION</span>
       <span><i class="legend-failed"></i> FAILED BRANCH</span>
       <span><i class="legend-revised"></i> DOMAIN REVISED</span>
-      <span><i class="legend-unchanged"></i> NO CHANGE</span>
+      <span><i class="legend-unchanged"></i> UNCHANGED CHECKS SUMMARIZED</span>
     </div>
     <div class="tree-viewport">
       <div class="tree-canvas" [style.zoom]="treeZoom">
@@ -213,7 +217,7 @@
           <ng-container *ngTemplateOutlet="runTemplate; context: { $implicit: run }"></ng-container>
         </ng-container>
       </div>
-      <div class="tree-empty" *ngIf="treeRuns.length === 0">TRACE READY · ADVANCE PLAYBACK TO REVEAL THE AC-3 QUEUE</div>
+      <div class="tree-empty" *ngIf="treeRuns.length === 0">NO ARC CONSISTENCY TRACE WAS RETURNED</div>
     </div>
   </section>
 
@@ -226,7 +230,7 @@
       </header>
       <div class="run-start-marker">
         <span>{{ run.initial ? 'INITIAL QUEUE · ALL 1,620 DIRECTED ARCS' : 'AC-3 QUEUE · ARCS FROM ASSIGNED CELL' }}</span>
-        <small>{{ run.roots.length }} ROOT ARC EVENTS REVEALED</small>
+        <small>{{ run.roots.length }} ROOT REVISIONS · {{ run.arcChecks }} CHECKS · {{ run.revisions }} REVISIONS · {{ run.arcChecks - run.revisions }} UNCHANGED CHECKS SUMMARIZED</small>
       </div>
       <div class="arc-root-list" *ngIf="run.roots.length; else waitingArcs">
         <ng-container *ngFor="let arcNode of run.roots">
@@ -250,7 +254,7 @@
   <ng-template #arcTemplate let-node let-run="run">
     <div class="arc-tree-branch">
       <article class="arc-card"
-        [class.arc-active]="run.activeArcId === node.step.id"
+        [class.arc-active]="currentArcId === node.step.id"
         [class.arc-unchanged]="!node.step.changed && !node.step.contradiction"
         [class.arc-contradiction]="node.step.contradiction"
         [attr.id]="'arc-' + node.step.id">
