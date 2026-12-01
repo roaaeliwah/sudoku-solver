@@ -156,18 +156,17 @@
           <span *ngFor="let segment of indexes" [class.filled]="segment < playbackSegmentsFilled"></span>
         </div>
 
-        <div class="step-log-heading"><span>LIVE STEP LOG</span><span>{{ visibleEvents.length }} / {{ playbackEvents.length }} STEPS</span></div>
+        <div class="step-log-heading"><span>LIVE STEP LOG</span><span>{{ currentStepIndex }} / {{ playbackEvents.length }} STEPS</span></div>
         <div class="step-log" aria-live="polite">
           <div class="empty-log" *ngIf="playbackEvents.length === 0">SOLVE A BOARD TO LOAD THE STEP SEQUENCE</div>
-          <div class="step-row" *ngFor="let event of visibleEvents; let stepIndex = index"
-            [class.active-step]="stepIndex === currentStepIndex - 1"
+          <div class="empty-log" *ngIf="currentStepIndex > visibleEvents.length">… {{ currentStepIndex - visibleEvents.length }} EARLIER STEPS HIDDEN</div>
+          <div class="step-row" *ngFor="let event of visibleEvents; let isLast = last"
+            [class.active-step]="isLast"
             [class.backtrack-step]="event.type === 'backtrack' || event.arc?.contradiction">
             <span class="step-number">{{ event.sequence.toString().padStart(2, '0') }}</span>
-            <span class="step-badge">{{ event.type | uppercase }}</span>
-            <span class="step-target" *ngIf="event.arc">{{ formatCell(event.arc.xi) }} → {{ formatCell(event.arc.xj) }}</span>
-            <span class="step-target" *ngIf="event.search">{{ formatCell(event.search.cell) }}</span>
-            <span class="step-value" *ngIf="event.arc">{{ event.arc.changed ? '-' + formatDomain(event.arc.removed) : '—' }}</span>
-            <span class="step-value" *ngIf="event.search">{{ event.search.action === 'backtrack' ? '-' : '+' }}{{ event.search.value }}</span>
+            <span class="step-badge">{{ stepBadge(event) }}</span>
+            <span class="step-target">{{ stepTarget(event) }}</span>
+            <span class="step-value">{{ stepDetail(event) }}</span>
           </div>
         </div>
       </ng-container>
@@ -192,27 +191,23 @@
     </aside>
   </div>
 
-  <section class="arc-tree-panel" *ngIf="treeLoaded" aria-label="Arc consistency search tree">
+  <section class="arc-tree-panel" *ngIf="treeLoaded" aria-label="Arc consistency log">
     <div class="tree-panel-heading">
-      <div class="tree-title"><span class="tree-title-mark"></span> ARC CONSISTENCY SEARCH TREE</div>
+      <div class="tree-title"><span class="tree-title-mark"></span> ARC CONSISTENCY LOG</div>
       <div class="tree-tools">
-        <button type="button" aria-label="Zoom out" (click)="zoomTree(-0.1)" [disabled]="treeZoom <= 0.4">−</button>
-        <span>{{ (treeZoom * 100).toFixed(0) }}%</span>
-        <input class="tree-zoom-slider" type="range" min="40" max="200" step="5"
-          [value]="treeZoom * 100" (input)="setTreeZoom($event)" aria-label="Tree zoom level">
-        <button type="button" aria-label="Zoom in" (click)="zoomTree(0.1)" [disabled]="treeZoom >= 2">+</button>
-        <button type="button" (click)="resetTreeZoom()">RESET ZOOM</button>
-        <button type="button" (click)="centerOnActiveRun()">CENTER ACTIVE RUN</button>
+        <button type="button" (click)="collapseAll()">COLLAPSE ALL</button>
+        <button type="button" (click)="centerOnActiveRun()">SHOW ACTIVE RUN</button>
       </div>
     </div>
     <div class="tree-legend">
-      <span><i class="legend-active"></i> ACTIVE / SOLUTION</span>
-      <span><i class="legend-failed"></i> FAILED BRANCH</span>
-      <span><i class="legend-revised"></i> DOMAIN REVISED</span>
-      <span><i class="legend-unchanged"></i> UNCHANGED CHECKS SUMMARIZED</span>
+      <span><i class="legend-revised"></i> REVISED · DOMAIN CHANGED</span>
+      <span><i class="legend-unchanged"></i> CHECKED · NO CHANGE</span>
+      <span><i class="legend-failed"></i> CONTRADICTION / FAILED BRANCH</span>
+      <span><i class="legend-active"></i> SOLUTION PATH</span>
+      <span>CLICK A ROW TO SHOW THE ARCS IT QUEUED</span>
     </div>
     <div class="tree-viewport">
-      <div class="tree-canvas" [style.zoom]="treeZoom">
+      <div class="ac-log">
         <ng-container *ngFor="let run of treeRuns">
           <ng-container *ngTemplateOutlet="runTemplate; context: { $implicit: run }"></ng-container>
         </ng-container>
@@ -221,68 +216,85 @@
     </div>
   </section>
 
+  <!-- One AC-3 run. Collapsed: one summary line. Expanded: its arcs, then the search branches below it. -->
   <ng-template #runTemplate let-run>
-    <section class="tree-run" [ngClass]="'run-' + run.state" [attr.data-run-id]="run.runId">
-      <header class="run-header">
+    <div class="log-run" [ngClass]="'run-' + run.state" [attr.data-run-id]="run.runId">
+      <button type="button" class="log-row run-row" [class.is-current]="activeTreeRunId === run.runId"
+        [attr.aria-expanded]="isExpanded('run-' + run.runId)" (click)="toggleExpanded('run-' + run.runId)">
+        <span class="log-caret">{{ isExpanded('run-' + run.runId) ? '▾' : '▸' }}</span>
         <span class="run-badge">RUN {{ run.runId }}</span>
         <strong>{{ runTitle(run) }}</strong>
+        <span class="log-meta">{{ run.queueSize }} arcs in starting queue · {{ run.arcChecks }} checked · {{ run.revisions }} revised · {{ run.arcChecks - run.revisions }} no change</span>
+        <span class="log-fail" *ngIf="failReason(run)">✖ {{ failReason(run) }}</span>
         <span class="run-state">{{ run.state | uppercase }}</span>
-      </header>
-      <div class="run-start-marker">
-        <span>{{ run.initial ? 'INITIAL QUEUE · ALL 1,620 DIRECTED ARCS' : 'AC-3 QUEUE · ARCS FROM ASSIGNED CELL' }}</span>
-        <small>{{ run.roots.length }} ROOT REVISIONS · {{ run.arcChecks }} CHECKS · {{ run.revisions }} REVISIONS · {{ run.arcChecks - run.revisions }} UNCHANGED CHECKS SUMMARIZED</small>
-      </div>
-      <div class="arc-root-list" *ngIf="run.roots.length; else waitingArcs">
-        <ng-container *ngFor="let arcNode of run.roots">
-          <ng-container *ngTemplateOutlet="arcTemplate; context: { $implicit: arcNode, run: run }"></ng-container>
+      </button>
+
+      <div class="log-children" *ngIf="isExpanded('run-' + run.runId)">
+        <!-- Jump straight to the revision that emptied a domain. -->
+        <button type="button" class="log-row fail-row" *ngIf="run.contradiction as step" (click)="revealArc(step)">
+          <span class="log-caret">✖</span>
+          <strong>FAILED HERE</strong>
+          #{{ step.sequence }} {{ formatCell(step.xi) }} → {{ formatCell(step.xj) }} ·
+          {{ formatCell(step.xi) }}: {{ formatDomain(step.domain_before) }} → {{ '{ }' }}
+          <span class="log-meta">show in log</span>
+        </button>
+
+        <ng-container *ngFor="let node of run.roots">
+          <ng-container *ngTemplateOutlet="arcTemplate; context: { $implicit: node }"></ng-container>
+        </ng-container>
+
+        <ng-container *ngIf="run.unchangedRoots.length">
+          <button type="button" class="log-row unchanged-row"
+            [attr.aria-expanded]="isExpanded('run-unchanged-' + run.runId)"
+            (click)="toggleExpanded('run-unchanged-' + run.runId)">
+            <span class="log-caret">{{ isExpanded('run-unchanged-' + run.runId) ? '▾' : '▸' }}</span>
+            {{ run.unchangedRoots.length }} starting-queue arcs checked · no change
+          </button>
+          <div class="log-children" *ngIf="isExpanded('run-unchanged-' + run.runId)">
+            <div class="log-row unchanged-row" *ngFor="let arc of run.unchangedRoots">
+              <span class="log-caret">·</span>{{ formatArc(arc) }} <span class="log-meta">no change</span>
+            </div>
+          </div>
+        </ng-container>
+
+        <ng-container *ngFor="let childRun of run.childRuns">
+          <ng-container *ngTemplateOutlet="runTemplate; context: { $implicit: childRun }"></ng-container>
         </ng-container>
       </div>
-      <ng-template #waitingArcs>
-        <div class="queue-waiting">WAITING FOR FIRST ARC CHECK…</div>
-      </ng-template>
-      <div class="run-children" *ngIf="run.childRuns.length">
-        <span class="branch-caption">SEARCH CONTINUES FROM THIS RUN</span>
-        <div class="run-child-list">
-          <ng-container *ngFor="let childRun of run.childRuns">
-            <ng-container *ngTemplateOutlet="runTemplate; context: { $implicit: childRun }"></ng-container>
-          </ng-container>
-        </div>
-      </div>
-    </section>
+    </div>
   </ng-template>
 
-  <ng-template #arcTemplate let-node let-run="run">
-    <div class="arc-tree-branch">
-      <article class="arc-card"
-        [class.arc-active]="currentArcId === node.step.id"
-        [class.arc-unchanged]="!node.step.changed && !node.step.contradiction"
+  <!-- One revision. Expanded: every arc it added to the queue and what happened to it. -->
+  <ng-template #arcTemplate let-node>
+    <div class="log-arc">
+      <button type="button" class="log-row arc-row"
+        [class.arc-active]="currentArcId === node.step.id || revealedArcId === node.step.id"
         [class.arc-contradiction]="node.step.contradiction"
-        [attr.id]="'arc-' + node.step.id">
-        <div class="arc-card-heading">
-          <span class="arc-sequence">#{{ node.step.sequence }}</span>
-          <strong>ARC: {{ formatCell(node.step.xi) }} → {{ formatCell(node.step.xj) }}</strong>
-          <button type="button" class="arc-expand" [attr.aria-expanded]="isArcExpanded(node.step.id)"
-            (click)="toggleArcDetails(node.step.id)">{{ isArcExpanded(node.step.id) ? '−' : '+' }}</button>
-        </div>
-        <div class="arc-domain-line">{{ formatCell(node.step.xi) }}: {{ formatDomain(node.step.domain_before) }} → {{ formatDomain(node.step.domain_after) }}</div>
-        <div class="arc-result-line" *ngIf="node.step.contradiction">CONTRADICTION · EMPTY DOMAIN</div>
-        <div class="arc-result-line" *ngIf="!node.step.contradiction && node.step.changed">REMOVED: {{ formatDomain(node.step.removed) }}</div>
-        <div class="arc-result-line no-change" *ngIf="!node.step.contradiction && !node.step.changed">NO DOMAIN CHANGE</div>
-        <div class="arc-drawer" *ngIf="isArcExpanded(node.step.id)">
-          <div class="drawer-title">ARCS ENQUEUED BY THIS REVISION</div>
-          <div class="queued-arc" *ngFor="let queued of node.step.queue_added">
-            {{ formatCell(queued[0]) }} → {{ formatCell(queued[1]) }}
-          </div>
-          <div class="queued-none" *ngIf="node.step.queue_added.length === 0">NO NEW ARCS QUEUED</div>
-        </div>
-      </article>
-      <div class="arc-children" *ngIf="node.children.length">
-        <div class="arc-connector-caption">ENQUEUED THESE ARCS <span>▼</span></div>
-        <div class="arc-child-list">
-          <ng-container *ngFor="let child of node.children">
-            <ng-container *ngTemplateOutlet="arcTemplate; context: { $implicit: child, run: run }"></ng-container>
+        [attr.id]="'arc-' + node.step.id"
+        [disabled]="node.step.queue_added.length === 0"
+        [attr.aria-expanded]="node.step.queue_added.length ? isExpanded(node.step.id) : null"
+        (click)="toggleExpanded(node.step.id)">
+        <span class="log-caret">{{ node.step.queue_added.length ? (isExpanded(node.step.id) ? '▾' : '▸') : '·' }}</span>
+        <span class="arc-sequence">#{{ node.step.sequence }}</span>
+        <strong>{{ formatCell(node.step.xi) }} → {{ formatCell(node.step.xj) }}</strong>
+        <span>{{ formatCell(node.step.xi) }}: {{ formatDomain(node.step.domain_before) }} → {{ formatDomain(node.step.domain_after) }}</span>
+        <span class="log-result" *ngIf="node.step.contradiction">CONTRADICTION · EMPTY DOMAIN</span>
+        <span class="log-result" *ngIf="!node.step.contradiction">removed {{ formatDomain(node.step.removed) }} · +{{ node.step.queue_added.length }} arcs queued</span>
+      </button>
+
+      <div class="log-children" *ngIf="isExpanded(node.step.id)">
+        <ng-container *ngFor="let entry of queueEntries(node)">
+          <ng-container *ngIf="entry.node; else plainEntry">
+            <ng-container *ngTemplateOutlet="arcTemplate; context: { $implicit: entry.node }"></ng-container>
           </ng-container>
-        </div>
+          <ng-template #plainEntry>
+            <div class="log-row" [class.unchanged-row]="entry.status === 'unchanged'"
+              [class.skipped-row]="entry.status === 'not-checked'">
+              <span class="log-caret">·</span>{{ formatArc(entry.arc) }}
+              <span class="log-meta">{{ entry.status === 'unchanged' ? 'checked · no change' : 'not checked · run stopped by a contradiction' }}</span>
+            </div>
+          </ng-template>
+        </ng-container>
       </div>
     </div>
   </ng-template>

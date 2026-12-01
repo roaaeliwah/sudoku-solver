@@ -3,6 +3,8 @@ import { ChangeDetectorRef, Component, OnDestroy, OnInit, inject } from '@angula
 import { ActivatedRoute } from '@angular/router';
 import { Subscription } from 'rxjs';
 import {
+  ArcPair,
+  ArcRunSummary,
   ArcTraceStep,
   Difficulty,
   SearchTraceStep,
@@ -12,11 +14,21 @@ import {
 
 type Mode = 'auto' | 'custom' | 'play';
 
+/** An arc that revised a domain, with the revisions caused by the arcs it queued. */
 interface ArcTreeNode {
   step: ArcTraceStep;
   children: ArcTreeNode[];
+  entries?: QueueEntry[]; // built the first time the row is expanded
 }
 
+/** One arc a revision added to the queue, and what happened when it was checked. */
+interface QueueEntry {
+  arc: ArcPair;
+  status: 'revised' | 'unchanged' | 'not-checked';
+  node?: ArcTreeNode;
+}
+
+/** One AC-3 run: preprocessing, or the inference after one assignment. */
 interface ArcRunView {
   runId: number;
   initial: boolean;
@@ -24,9 +36,17 @@ interface ArcRunView {
   state: 'active' | 'failed' | 'solution' | 'neutral';
   roots: ArcTreeNode[];
   childRuns: ArcRunView[];
+  parent: ArcRunView | null;
+  queueSize: number;
+  unchangedRoots: ArcPair[];
+  stopped: boolean;
+  contradiction: ArcTraceStep | null; // the revision that emptied a domain, if any
   arcChecks: number;
   revisions: number;
 }
+
+/** Only the newest rows of the live step log are drawn, so long solves don't freeze the page. */
+const STEP_LOG_LIMIT = 200;
 
 const PREVIEW_BOARD = [
   [5, 3, 0, 0, 7, 0, 0, 0, 0],
@@ -54,7 +74,13 @@ export class Workspace implements OnInit, OnDestroy {
   private routeSubscription?: Subscription;
   private operationSubscription?: Subscription;
   private playbackTimer?: number;
-  private readonly expandedArcIds = new Set<string>();
+  // Keys of the expanded log rows: 'run-<id>', 'run-unchanged-<id>' or an arc step id.
+  // Rows are collapsed by default and only expanded rows are drawn.
+  private readonly expanded = new Set<string>();
+  private runById = new Map<number, ArcRunView>();
+  private arcNodeById = new Map<string, ArcTreeNode>();
+  private runSummaries: ArcRunSummary[] = [];
+  revealedArcId: string | null = null; // arc row highlighted by "failed here"
   private moveCheckSequence = 0;
 
   readonly indexes = [0, 1, 2, 3, 4, 5, 6, 7, 8];
@@ -68,6 +94,9 @@ export class Workspace implements OnInit, OnDestroy {
   fixedCells = this.createFixedCells(this.startingBoard);
   selectedCell: [number, number] = [0, 2];
   conflictCells: [number, number][] = [];
+  // Solution of the generated puzzle (null for custom boards or the preview board,
+  // where moves are only checked against the Sudoku rules).
+  solutionBoard: number[][] | null = null;
   undoStack: number[][][] = [];
   liveCheck = true;
   isInputLocked = false;
@@ -83,7 +112,6 @@ export class Workspace implements OnInit, OnDestroy {
   treeRuns: ArcRunView[] = [];
   treeLoaded = false;
   treeSolved: boolean | null = null;
-  treeZoom = 1;
   activeTreeRunId: number | null = null;
   currentStepIndex = 0;
   isPlaying = false;
@@ -136,7 +164,8 @@ export class Workspace implements OnInit, OnDestroy {
   }
 
   get visibleEvents(): SolveTraceEvent[] {
-    return this.playbackEvents.slice(0, this.currentStepIndex);
+    const start = Math.max(0, this.currentStepIndex - STEP_LOG_LIMIT);
+    return this.playbackEvents.slice(start, this.currentStepIndex);
   }
 
   get activeRunId(): number | null { return this.activeTreeRunId; }
@@ -168,11 +197,14 @@ export class Workspace implements OnInit, OnDestroy {
     this.treeSolved = null;
     this.activeTreeRunId = null;
     this.currentArcId = null;
-    this.expandedArcIds.clear();
+    this.expanded.clear();
+    this.runById.clear();
+    this.runSummaries = [];
     this.currentStepIndex = 0;
     this.undoStack = [];
     this.isInputLocked = false;
     this.conflictCells = [];
+    this.solutionBoard = null;
 
     if (this.mode === 'custom') {
       this.startingBoard = this.emptyBoard();
@@ -214,6 +246,7 @@ export class Workspace implements OnInit, OnDestroy {
     this.operationSubscription = this.api.generateBoard(this.difficulty).subscribe({
       next: (result) => {
         this.startingBoard = this.copyBoard(result.board);
+        this.solutionBoard = this.copyBoard(result.solution);
         this.setBoard(result.board);
         this.playbackStart = this.copyBoard(result.board);
         this.playbackBoard = this.copyBoard(result.board);
@@ -240,6 +273,7 @@ export class Workspace implements OnInit, OnDestroy {
     this.stopPlayback();
     this.moveCheckSequence += 1;
     this.startingBoard = this.emptyBoard();
+    this.solutionBoard = null;
     this.setBoard(this.startingBoard);
     this.playbackStart = this.copyBoard(this.board);
     this.playbackBoard = this.copyBoard(this.board);
@@ -268,16 +302,50 @@ export class Workspace implements OnInit, OnDestroy {
     this.startingBoard = this.copyBoard(inputBoard);
     this.playbackStart = this.copyBoard(inputBoard);
 
+    if (this.mode !== 'custom') {
+      this.runSolve(inputBoard, false);
+      return;
+    }
+
+    // Custom boards are typed by the user, so check them with backtracking first:
+    // tell the user if there is no solution, or more than one.
+    this.statusMessage = 'Checking board…';
+    this.operationSubscription = this.api.validateComplete(inputBoard).subscribe({
+      next: (check) => {
+        if (!check.valid || !check.solvable) {
+          this.errorMessage = `UNSOLVABLE BOARD — ${check.message.toUpperCase()}`;
+          this.statusMessage = 'Fix the board and try again';
+          this.isBusy = false;
+          this.changeDetector.markForCheck();
+          return;
+        }
+        this.runSolve(inputBoard, !check.unique);
+      },
+      error: () => {
+        this.errorMessage = 'Could not connect to the backend to check this board.';
+        this.isBusy = false;
+        this.changeDetector.markForCheck();
+      }
+    });
+  }
+
+  /** Ask the AC solver for a solution and load the playback and the AC log. */
+  private runSolve(inputBoard: number[][], multipleSolutions: boolean): void {
+    // Shown next to the result when the board has more than one solution.
+    const note = multipleSolutions ? ' · MORE THAN ONE SOLUTION EXISTS, SHOWING ONE' : '';
+    this.statusMessage = 'Solving puzzle…';
     this.operationSubscription = this.api.solve(inputBoard).subscribe({
       next: (result) => {
         this.solveTimeMs = result.timeMs;
         this.solvable = result.solved;
         this.fullTrace = result.trace;
+        this.runSummaries = result.runs;
         // Playback focuses on visible board changes and search decisions.
         // The complete domain-revision trace remains available in the tree.
         this.playbackEvents = result.trace.filter((event) =>
           !!event.search || !!event.arc?.contradiction ||
-          (!!event.arc?.changed && event.arc.domain_after.length === 1)
+          // Every arc event is a revision; one left with a single value places a number.
+          (!!event.arc && event.arc.domain_after.length === 1)
         );
         this.finalSolutionBoard = this.copyBoard(result.board);
         this.treeLoaded = true;
@@ -292,9 +360,9 @@ export class Workspace implements OnInit, OnDestroy {
           this.statusMessage = 'Solver could not complete this puzzle';
         } else if (this.playbackEvents.length === 0) {
           this.playbackBoard = this.copyBoard(result.board);
-          this.statusMessage = 'BOARD SOLVED · no search playback steps returned';
+          this.statusMessage = 'BOARD SOLVED · no search playback steps returned' + note;
         } else {
-          this.statusMessage = 'SOLUTION READY · playback started';
+          this.statusMessage = 'SOLUTION READY · playback started' + note;
         }
         this.isBusy = false;
         this.updatePlaybackCursor(0);
@@ -344,6 +412,12 @@ export class Workspace implements OnInit, OnDestroy {
             ? 'CONFLICT DETECTED — UNDO STEP TO CONTINUE'
             : 'CONFLICT DETECTED — CORRECT OR UNDO THIS ENTRY';
           this.isInputLocked = this.mode === 'play';
+        } else if (this.isWrongForSolution(row, col, value)) {
+          // No rule is broken yet, but the number differs from the puzzle's
+          // unique solution, so the board can no longer be completed.
+          this.conflictCells = [[row, col]];
+          this.errorMessage = 'WRONG NUMBER — DOES NOT MATCH THE SOLUTION · UNDO STEP TO CONTINUE';
+          this.isInputLocked = true;
         } else {
           this.statusMessage = 'MOVE VERIFIED';
         }
@@ -356,6 +430,12 @@ export class Workspace implements OnInit, OnDestroy {
         this.changeDetector.markForCheck();
       }
     });
+  }
+
+  /** Play mode with a generated puzzle: is this value different from the solution? */
+  private isWrongForSolution(row: number, col: number, value: number): boolean {
+    return this.mode === 'play' && this.solutionBoard !== null
+      && this.solutionBoard[row][col] !== value;
   }
 
   eraseSelected(): void {
@@ -374,7 +454,9 @@ export class Workspace implements OnInit, OnDestroy {
     const previousBoard = this.undoStack.pop();
     if (!previousBoard) return;
     this.moveCheckSequence += 1;
-    this.setBoard(previousBoard);
+    // Restore only the values. setBoard() would recompute the fixed cells and
+    // turn the player's earlier entries into givens.
+    this.board = this.copyBoard(previousBoard);
     this.conflictCells = [];
     this.isInputLocked = false;
     this.errorMessage = '';
@@ -428,7 +510,7 @@ export class Workspace implements OnInit, OnDestroy {
     if (event?.search?.action === 'assign') {
       return event.search.cell[0] === row && event.search.cell[1] === col;
     }
-    return !!event?.arc?.changed && event.arc.domain_after.length === 1
+    return !!event?.arc && event.arc.domain_after.length === 1
       && event.arc.xi[0] === row && event.arc.xi[1] === col;
   }
 
@@ -562,7 +644,7 @@ export class Workspace implements OnInit, OnDestroy {
             branchSnapshots.splice(snapshotIndex);
           }
         }
-      } else if (event.arc?.changed && event.arc.domain_after.length === 1) {
+      } else if (event.arc && event.arc.domain_after.length === 1) {
         board[event.arc.xi[0]][event.arc.xi[1]] = event.arc.domain_after[0];
       }
     }
@@ -582,7 +664,9 @@ export class Workspace implements OnInit, OnDestroy {
     this.treeSolved = null;
     this.activeTreeRunId = null;
     this.currentArcId = null;
-    this.expandedArcIds.clear();
+    this.expanded.clear();
+    this.runById.clear();
+    this.runSummaries = [];
   }
 
   private rebuildTreeState(): void {
@@ -592,35 +676,32 @@ export class Workspace implements OnInit, OnDestroy {
       return;
     }
 
-    const firstArc = this.fullTrace.find((event) => event.arc)?.arc;
-    const initialRunId = firstArc?.run_id ?? 1;
-    const initialRun: ArcRunView = {
-      runId: initialRunId,
-      initial: true,
+    const initialRunId = this.runSummaries[0]?.run_id ?? 1;
+    const newRun = (runId: number, initial: boolean): ArcRunView => ({
+      runId,
+      initial,
       assignment: null,
-      state: 'active',
+      state: initial ? 'active' : 'neutral',
       roots: [],
       childRuns: [],
+      parent: null,
+      queueSize: 0,
+      unchangedRoots: [],
+      stopped: false,
+      contradiction: null,
       arcChecks: 0,
       revisions: 0
-    };
+    });
+    const initialRun = newRun(initialRunId, true);
     const runById = new Map<number, ArcRunView>([[initialRunId, initialRun]]);
     const arcByRun = new Map<number, Map<string, ArcTreeNode>>();
+    const nodeById = new Map<string, ArcTreeNode>();
     const assignmentStack: ArcRunView[] = [];
     const ensureRun = (runId: number | null): ArcRunView => {
       const id = runId ?? initialRunId;
       const existing = runById.get(id);
       if (existing) return existing;
-      const run: ArcRunView = {
-        runId: id,
-        initial: false,
-        assignment: null,
-        state: 'neutral',
-        roots: [],
-        childRuns: [],
-        arcChecks: 0,
-        revisions: 0
-      };
+      const run = newRun(id, false);
       runById.set(id, run);
       return run;
     };
@@ -631,19 +712,18 @@ export class Workspace implements OnInit, OnDestroy {
         run.assignment = event.search;
         run.state = 'active';
         const parent = assignmentStack[assignmentStack.length - 1] ?? initialRun;
+        run.parent = parent;
         parent.childRuns.push(run);
         assignmentStack.push(run);
       } else if (event.type === 'arc_check' && event.arc) {
         const arc = event.arc;
         const run = ensureRun(event.run_id);
-        run.arcChecks += 1;
-
-        // Unchanged checks are leaves: summarize their count while keeping every
-        // domain revision and every causal parent/child branch in the tree.
-        if (!arc.changed && !arc.contradiction) continue;
-
+        // This revision, plus the arcs it queued that were checked with no change.
         run.revisions += 1;
+        run.arcChecks += 1 + arc.unchanged.length;
+        if (arc.contradiction) run.contradiction = arc;
         const node: ArcTreeNode = { step: arc, children: [] };
+        nodeById.set(arc.id, node);
         let runNodes = arcByRun.get(run.runId);
         if (!runNodes) {
           runNodes = new Map<string, ArcTreeNode>();
@@ -664,6 +744,15 @@ export class Workspace implements OnInit, OnDestroy {
       }
     }
 
+    // Starting-queue arcs that changed nothing come from the per-run summaries.
+    for (const summary of this.runSummaries) {
+      const run = ensureRun(summary.run_id);
+      run.queueSize = summary.queue_size;
+      run.unchangedRoots = summary.unchanged;
+      run.stopped = summary.stopped;
+      run.arcChecks += summary.unchanged.length;
+    }
+
     if (this.treeSolved) {
       initialRun.state = 'solution';
       for (const run of assignmentStack) run.state = 'solution';
@@ -671,9 +760,59 @@ export class Workspace implements OnInit, OnDestroy {
       initialRun.state = 'failed';
     }
 
+    this.runById = runById;
+    this.arcNodeById = nodeById;
+    this.revealedArcId = null;
     this.treeRuns = [initialRun];
+    this.expanded.clear();
+    this.expanded.add(`run-${initialRun.runId}`); // show the first level; the rest on click
     this.activeTreeRunId = initialRun.runId;
     this.currentArcId = null;
+  }
+
+  isExpanded(key: string): boolean {
+    return this.expanded.has(key);
+  }
+
+  toggleExpanded(key: string): void {
+    if (this.expanded.has(key)) this.expanded.delete(key);
+    else this.expanded.add(key);
+  }
+
+  collapseAll(): void {
+    this.expanded.clear();
+    if (this.treeRuns[0]) this.expanded.add(`run-${this.treeRuns[0].runId}`);
+  }
+
+  /**
+   * Every arc a revision added to the queue, and what happened when it was checked:
+   * revised (it changed a domain too, so it can be expanded), checked with no change,
+   * or never checked because a contradiction ended the run first.
+   */
+  queueEntries(node: ArcTreeNode): QueueEntry[] {
+    if (node.entries) return node.entries;
+
+    const childByArc = new Map<string, ArcTreeNode>();
+    for (const child of node.children) {
+      childByArc.set(this.arcKey([child.step.xi, child.step.xj]), child);
+    }
+    const unchanged = new Set<string>();
+    for (const arc of node.step.unchanged) unchanged.add(this.arcKey(arc));
+
+    const entries: QueueEntry[] = [];
+    for (const arc of node.step.queue_added) {
+      const key = this.arcKey(arc);
+      const child = childByArc.get(key);
+      if (child) entries.push({ arc, status: 'revised', node: child });
+      else if (unchanged.has(key)) entries.push({ arc, status: 'unchanged' });
+      else entries.push({ arc, status: 'not-checked' });
+    }
+    node.entries = entries;
+    return entries;
+  }
+
+  private arcKey(arc: ArcPair): string {
+    return `${arc[0][0]},${arc[0][1]}-${arc[1][0]},${arc[1][1]}`;
   }
 
   private updatePlaybackCursor(index: number): void {
@@ -691,42 +830,84 @@ export class Workspace implements OnInit, OnDestroy {
     return `{${domain.join(', ')}}`;
   }
 
-  isArcExpanded(id: string): boolean {
-    return this.expandedArcIds.has(id);
+  formatArc(arc: ArcPair): string {
+    return `${this.formatCell(arc[0])} → ${this.formatCell(arc[1])}`;
   }
 
-  toggleArcDetails(id: string): void {
-    if (this.expandedArcIds.has(id)) this.expandedArcIds.delete(id);
-    else this.expandedArcIds.add(id);
+  /** Why a run failed, shown on its row; empty if it did not fail. */
+  failReason(run: ArcRunView): string {
+    const step = run.contradiction;
+    if (step) {
+      return `stopped: ${this.formatCell(step.xi)} ran out of values `
+        + `(arc ${this.formatCell(step.xi)} → ${this.formatCell(step.xj)})`;
+    }
+    if (run.state === 'failed') {
+      // Its own AC-3 found no contradiction, so every guess made below it failed.
+      return run.childRuns.length ? 'every guess below it failed' : 'no solution';
+    }
+    return '';
+  }
+
+  /** Open every run and arc row on the way to this arc, then scroll to it. */
+  revealArc(step: ArcTraceStep): void {
+    let run = this.runById.get(step.run_id) ?? null;
+    while (run) {
+      this.expanded.add(`run-${run.runId}`);
+      run = run.parent;
+    }
+    let parentId = step.parent_step_id;
+    while (parentId) {
+      this.expanded.add(parentId);
+      parentId = this.arcNodeById.get(parentId)?.step.parent_step_id ?? null;
+    }
+    this.revealedArcId = step.id;
+    this.changeDetector.detectChanges(); // draw the opened rows before scrolling
+    document.getElementById(`arc-${step.id}`)?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  }
+
+  // ---------- Live step log labels ----------
+  // An arc step in the playback means AC-3 left a cell with one value (it is placed),
+  // or emptied a domain (dead end). Search steps are a guess or its undo.
+
+  stepBadge(event: SolveTraceEvent): string {
+    if (event.search) return event.search.action === 'assign' ? 'ASSIGN' : 'BACKTRACK';
+    return event.arc?.contradiction ? 'DEAD END' : 'AC-3';
+  }
+
+  stepTarget(event: SolveTraceEvent): string {
+    if (event.search) {
+      const sign = event.search.action === 'assign' ? '=' : '≠';
+      return `${this.formatCell(event.search.cell)} ${sign} ${event.search.value}`;
+    }
+    if (!event.arc) return '';
+    const cell = this.formatCell(event.arc.xi);
+    return event.arc.contradiction ? `${cell} = { }` : `${cell} = ${event.arc.domain_after[0]}`;
+  }
+
+  stepDetail(event: SolveTraceEvent): string {
+    if (event.search) return event.search.action === 'assign' ? 'guess' : 'undo';
+    return event.arc ? `arc → ${this.formatCell(event.arc.xj)}` : '';
   }
 
   runTitle(run: ArcRunView): string {
-    if (run.initial) return 'INITIAL AC-3 RUN — STARTS WITH ALL 1,620 ARCS';
+    if (run.initial) return 'INITIAL AC-3 (PREPROCESSING)';
     const step = run.assignment;
     return step
-      ? `SEARCH TRIES ${this.formatCell(step.cell)} = ${step.value}`
+      ? `TRY ${this.formatCell(step.cell)} = ${step.value} → AC-3 INFERENCE`
       : `AC-3 RUN ${run.runId}`;
   }
 
-  zoomTree(amount: number): void {
-    this.setTreeZoomValue(this.treeZoom + amount);
-  }
-
-  setTreeZoom(event: Event): void {
-    const percent = Number((event.target as HTMLInputElement).value);
-    if (Number.isFinite(percent)) this.setTreeZoomValue(percent / 100);
-  }
-
-  resetTreeZoom(): void { this.treeZoom = 1; }
-
-  private setTreeZoomValue(value: number): void {
-    this.treeZoom = Math.min(2, Math.max(0.4, Number(value.toFixed(2))));
-  }
-
+  /** Expand every run on the way to the run playback is in, then scroll to it. */
   centerOnActiveRun(): void {
     if (this.activeTreeRunId === null) return;
+    let run = this.runById.get(this.activeTreeRunId) ?? null;
+    while (run) {
+      this.expanded.add(`run-${run.runId}`);
+      run = run.parent;
+    }
+    this.changeDetector.detectChanges(); // draw the newly expanded rows before scrolling
     document.querySelector(`[data-run-id="${this.activeTreeRunId}"]`)
-      ?.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'center' });
+      ?.scrollIntoView({ behavior: 'smooth', block: 'center' });
   }
 
   private setBoard(board: number[][]): void {

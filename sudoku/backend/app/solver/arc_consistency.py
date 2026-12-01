@@ -10,8 +10,12 @@ Flow:
              if no domain is empty: recurse
              restore domains                             <- undo assignment + inferences
 
-Every revision and every assign/backtrack is logged, so the GUI and the report
-can draw the AC tree.
+Every arc AC-3 processes is logged, so the GUI and the report can show the AC tree:
+    - an arc that removed values -> a full ArcStep (domain before/after, removed values,
+      arcs it added to the queue)
+    - an arc that changed nothing -> just its (Xi, Xj) pair, stored under the step that
+      queued it (or under its ACRun if it was in the run's starting queue)
+Assign/backtrack decisions are logged as SearchSteps.
 """
 
 from collections import deque
@@ -27,7 +31,7 @@ Arc = tuple[Cell, Cell]
 
 @dataclass
 class ArcStep:
-    """One processed AC-3 queue entry, whether or not it changed a domain."""
+    """One processed AC-3 arc that removed values from Di (a revision)."""
     xi: Cell
     xj: Cell
     removed: list[int] = field(default_factory=list)
@@ -39,8 +43,19 @@ class ArcStep:
     domain_before: list[int] = field(default_factory=list)
     queue_added: list[Arc] = field(default_factory=list)
     parent_step_id: str | None = None
-    changed: bool = False
     contradiction: bool = False
+    # Arcs this step added to the queue that were later checked and changed nothing.
+    unchanged: list[Arc] = field(default_factory=list)
+
+
+@dataclass
+class ACRun:
+    """One call of AC-3: the preprocessing run, or the inference after an assignment."""
+    run_id: int
+    queue_size: int  # arcs in the starting queue
+    # Starting-queue arcs that were checked and changed nothing.
+    unchanged: list[Arc] = field(default_factory=list)
+    stopped: bool = False  # True if a contradiction ended the run early
 
 
 @dataclass
@@ -62,6 +77,7 @@ class ACResult:
     search_steps: list[SearchStep]
     time_ms: float
     trace: list[ArcStep | SearchStep] = field(default_factory=list)
+    runs: list[ACRun] = field(default_factory=list)
 
 
 class ArcConsistencySolver:
@@ -73,11 +89,13 @@ class ArcConsistencySolver:
         self.steps: list[ArcStep] = []
         self.search_steps: list[SearchStep] = []
         self.trace: list[ArcStep | SearchStep] = []
+        self.runs: list[ACRun] = []
+        self._steps_by_id: dict[str, ArcStep] = {}
         self.depth = 0
         self._sequence = 0
         self._next_run_id = 1
 
-    # ---------- Arc consistency (slide 32) ----------
+    # Arc consistency
 
     def revise(self, xi: Cell, xj: Cell) -> bool:
         """Remove each x in Di that has no y in Dj with x != y.
@@ -104,49 +122,66 @@ class ArcConsistencySolver:
 
     def ac3(self, queue: deque[Arc] | None = None) -> bool:
         """AC-3 with a queue of arcs.
-
-        queue=None -> start with all arcs (preprocessing).
-        When REVISE(Xi, Xj) changes Di, add (Xk, Xi) for every neighbor Xk != Xj.
-        Returns False if some domain becomes empty (inconsistent).
         """
         run_id = self._next_run_id
         self._next_run_id += 1
         initial_arcs = self.csp.get_arcs() if queue is None else list(queue)
-        # Keep the arc that caused each queue insertion. Initial queue entries
-        # have no parent; re-enqueued entries point to the revision that added them.
+        
         pending: deque[tuple[Arc, str | None]] = deque(
             (arc, None) for arc in initial_arcs
         )
 
+        # a set to avoid adding duplicate arcs
+        queued: set[Arc] = set(initial_arcs)
+
+        run = ACRun(run_id=run_id, queue_size=len(initial_arcs))
+        if self.record_trace:
+            self.runs.append(run)
+
         while pending:
             (xi, xj), parent_step_id = pending.popleft()
 
+            queued.discard((xi, xj))
+            
             if not self.record_trace:
                 # Same algorithm as below, without building ArcStep records.
                 if self.revise(xi, xj):
                     if not self.csp.domains[xi]:
                         return False
                     for neighbor in sorted(self.csp.neighbors[xi]):
-                        if neighbor != xj:
-                            pending.append(((neighbor, xi), None))
+                        arc = (neighbor, xi)
+
+                        if neighbor != xj and arc not in queued:
+                            pending.append((arc, None))
+                            queued.add(arc)
                 continue
 
-            domain_before = sorted(self.csp.domains[xi])
-            self.revise(xi, xj)
+            before = set(self.csp.domains[xi])
+            if not self.revise(xi, xj):
+                # Checked, no change: log only the arc, under whoever queued it.
+                # (Most checks are like this, so a full record each would be huge.)
+                if parent_step_id is None:
+                    run.unchanged.append((xi, xj))
+                else:
+                    self._steps_by_id[parent_step_id].unchanged.append((xi, xj))
+                continue
+
+            # Di changed: build the full record (sorted only here, not on every check).
+            domain_before = sorted(before)
             domain_after = sorted(self.csp.domains[xi])
-            removed = sorted(set(domain_before) - set(domain_after))
+            removed = sorted(before - self.csp.domains[xi])
             contradiction = not domain_after
 
             self._sequence += 1
             step_id = f"arc-{self._sequence}"
             queue_added: list[Arc] = []
-            if removed and not contradiction:
+            if not contradiction:
                 # A smaller Di can affect every neighbor except the cell that
                 # was just used to revise it.
                 queue_added = [
                     (neighbor, xi)
                     for neighbor in sorted(self.csp.neighbors[xi])
-                    if neighbor != xj
+                    if neighbor != xj and (neighbor, xi) not in queued
                 ]
 
             step = ArcStep(
@@ -160,25 +195,27 @@ class ArcConsistencySolver:
                 domain_after=domain_after,
                 queue_added=queue_added,
                 parent_step_id=parent_step_id,
-                changed=bool(removed),
                 contradiction=contradiction,
                 depth=self.depth,
             )
             self.steps.append(step)
             self.trace.append(step)
+            self._steps_by_id[step_id] = step
 
             if contradiction:
+                run.stopped = True
                 return False
 
             for arc in queue_added:
                 pending.append((arc, step_id))
+                queued.add(arc)
 
         for cell in self.csp.variables:
             if not self.csp.domains[cell]:
                 return False
         return True
 
-    # ---------- Search with inference (slide 34) ----------
+    # Search with inference
 
     def _select_mrv(self) -> Cell | None:
         """SELECT-UNASSIGNED-VARIABLE: unassigned cell with the smallest domain (MRV).
@@ -276,7 +313,7 @@ class ArcConsistencySolver:
         for cell, domain in saved.items():
             self.csp.domains[cell] = set(domain)
 
-    # ---------- Driver ----------
+    # Driver
 
     def update_grid(self) -> bool:
         """Write every singleton domain into the grid. Returns True if any cell changed."""
@@ -310,5 +347,6 @@ class ArcConsistencySolver:
             steps=self.steps,
             search_steps=self.search_steps,
             trace=self.trace,
+            runs=self.runs,
             time_ms=elapsed_ms,
         )

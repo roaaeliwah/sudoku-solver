@@ -21,8 +21,11 @@ class SolveRequest(BaseModel):
     board: Grid
 
 
+ArcModel = tuple[tuple[int, int], tuple[int, int]]  # (Xi, Xj)
+
+
 class ArcStepModel(BaseModel):
-    """One processed arc and its effect on the CSP queue/domains."""
+    """One arc that removed values, and its effect on the CSP queue/domains."""
     id: str
     sequence: int
     run_id: int
@@ -31,11 +34,19 @@ class ArcStepModel(BaseModel):
     domain_before: list[int]
     removed: list[int]
     domain_after: list[int]
-    queue_added: list[tuple[tuple[int, int], tuple[int, int]]]
+    queue_added: list[ArcModel]
     parent_step_id: str | None
-    changed: bool
     contradiction: bool
     depth: int
+    unchanged: list[ArcModel] = []  # queued by this step, checked later, no change
+
+
+class ACRunModel(BaseModel):
+    """One AC-3 call: its starting queue size and the starting arcs that changed nothing."""
+    run_id: int
+    queue_size: int
+    unchanged: list[ArcModel] = []
+    stopped: bool = False
 
 
 class SearchStepModel(BaseModel):
@@ -60,8 +71,8 @@ class TraceEventModel(BaseModel):
 class SolveResponse(BaseModel):
     solved: bool
     board: Grid
-    search_steps: list[SearchStepModel] = []
-    trace: list[TraceEventModel] = []
+    trace: list[TraceEventModel] = []  # arc revisions + assign/backtrack steps, in order
+    runs: list[ACRunModel] = []
     time_ms: float
 
 
@@ -69,6 +80,7 @@ class SolveResponse(BaseModel):
 
 class GenerateResponse(BaseModel):
     board: Grid
+    solution: Grid  # the puzzle's unique solution (play mode checks moves against it)
     difficulty: Difficulty
 
 
@@ -81,6 +93,7 @@ class ValidateRequest(BaseModel):
 class ValidateResponse(BaseModel):
     valid: bool
     solvable: bool
+    unique: bool = False  # exactly one solution
     message: str = ""
 
 

@@ -3,10 +3,11 @@ import { Injectable, inject } from '@angular/core';
 import { Observable, map } from 'rxjs';
 
 export type Difficulty = 'easy' | 'medium' | 'hard';
-export type SearchAction = 'ASSIGN' | 'BACKTRACK';
 
 export interface GeneratedBoard {
   board: number[][];
+  /** The puzzle's unique solution, used to check moves in play mode. */
+  solution: number[][];
   difficulty: string;
 }
 
@@ -16,13 +17,10 @@ export interface ConsistencyResult {
   message: string;
 }
 
-export interface PlaybackStep {
-  action: SearchAction;
-  cell: [number, number];
-  value: number;
-  depth: number;
-}
+/** A directed arc (Xi, Xj) as two [row, col] cells. */
+export type ArcPair = [[number, number], [number, number]];
 
+/** One arc that removed values from Xi's domain (a revision). */
 export interface ArcTraceStep {
   id: string;
   sequence: number;
@@ -32,11 +30,20 @@ export interface ArcTraceStep {
   domain_before: number[];
   removed: number[];
   domain_after: number[];
-  queue_added: [[number, number], [number, number]][];
+  queue_added: ArcPair[];
   parent_step_id: string | null;
-  changed: boolean;
   contradiction: boolean;
   depth: number;
+  /** Arcs this step queued that were later checked and changed nothing. */
+  unchanged: ArcPair[];
+}
+
+/** One AC-3 call: its starting queue and the starting arcs that changed nothing. */
+export interface ArcRunSummary {
+  run_id: number;
+  queue_size: number;
+  unchanged: ArcPair[];
+  stopped: boolean;
 }
 
 export interface SearchTraceStep {
@@ -59,8 +66,8 @@ export interface SolveTraceEvent {
 export interface SolveResult {
   solved: boolean;
   board: number[][];
-  searchSteps: PlaybackStep[];
   trace: SolveTraceEvent[];
+  runs: ArcRunSummary[];
   timeMs: number;
 }
 
@@ -86,14 +93,16 @@ interface BackendTraceEvent {
 interface BackendSolveResult {
   solved: boolean;
   board: number[][];
-  search_steps?: BackendSearchStep[];
   trace?: BackendTraceEvent[];
+  runs?: ArcRunSummary[];
   time_ms: number;
 }
 
 export interface CompleteValidation {
   valid: boolean;
   solvable: boolean;
+  /** Exactly one solution. */
+  unique: boolean;
   message: string;
 }
 
@@ -129,23 +138,9 @@ export class SudokuApiService {
   solve(board: number[][]): Observable<SolveResult> {
     return this.http.post<BackendSolveResult>(`${this.baseUrl}/solve`, { board }).pipe(
       map((result) => {
-        const searchSteps: PlaybackStep[] = [];
-        for (const step of result.search_steps ?? []) {
-          const action = step.action.toUpperCase();
-          if (action === 'ASSIGN' || action === 'BACKTRACK') {
-            searchSteps.push({
-              action,
-              cell: step.cell,
-              value: step.value,
-              depth: step.depth
-            });
-          }
-        }
-
         return {
           solved: result.solved,
           board: result.board,
-          searchSteps,
           trace: (result.trace ?? []).map((event) => ({
             sequence: event.sequence,
             type: event.type,
@@ -153,6 +148,7 @@ export class SudokuApiService {
             arc: event.arc,
             search: event.search as SearchTraceStep | undefined
           })),
+          runs: result.runs ?? [],
           timeMs: result.time_ms
         };
       })
